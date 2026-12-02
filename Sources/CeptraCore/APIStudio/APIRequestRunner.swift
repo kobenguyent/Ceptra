@@ -30,6 +30,7 @@ public enum APIRequestRunner {
         effectiveAuth: APIAuthConfig,
         variables: [String: String],
         folderPath: String = "",
+        inheritedPostResponseScripts: [String] = [],
         options: APIRunOptions = APIRunOptions()
     ) async -> APIExecutionResult {
         let startedAt = Date()
@@ -239,9 +240,21 @@ public enum APIRequestRunner {
                 prettyText = prettyPrintIfJSON(decoded) + suffix
             }
 
+            var effectiveAssertions = request.assertions
+            var effectiveExtractors = request.extractors
+            for script in inheritedPostResponseScripts where !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let (inheritedRules, inheritedExts) = APIFormatCodec.parsePostmanTestScriptHints(script)
+                for r in inheritedRules where !effectiveAssertions.contains(where: { $0.target == r.target && $0.property == r.property && $0.op == r.op && $0.expectedValue == r.expectedValue }) {
+                    effectiveAssertions.append(r)
+                }
+                for e in inheritedExts where !effectiveExtractors.contains(where: { $0.targetVariableName == e.targetVariableName && $0.expression == e.expression }) {
+                    effectiveExtractors.append(e)
+                }
+            }
+
             let timings = collector.buildTimings(fallbackTotalMs: elapsedMs)
             let assertionResults = evaluateAssertions(
-                rules: request.assertions,
+                rules: effectiveAssertions,
                 statusCode: http.statusCode,
                 durationMs: elapsedMs,
                 headers: responseHeaders,
@@ -249,7 +262,7 @@ public enum APIRequestRunner {
                 variables: variables
             )
             let extracted = extractVariables(
-                extractors: request.extractors,
+                extractors: effectiveExtractors,
                 headers: responseHeaders,
                 body: bodyText
             )
@@ -322,17 +335,26 @@ public enum APIRequestRunner {
 
         for (idx, entry) in entries.enumerated() {
             if Task.isCancelled { break }
+            let ancestorScripts = collection.ancestorScripts(forRequestID: entry.request.id)
             let result = await execute(
                 request: entry.request,
                 effectiveAuth: entry.effectiveAuth,
                 variables: runtimeVars,
                 folderPath: entry.folderPath,
+                inheritedPostResponseScripts: ancestorScripts.postScripts,
                 options: options
             )
             results.append(result)
 
-            // Propagate extracted variables for subsequent requests
-            for extractor in entry.request.extractors where extractor.isEnabled && !extractor.targetVariableName.isEmpty {
+            // Propagate extracted variables for subsequent requests (from request + inherited collection/folder scripts)
+            var allExtractors = entry.request.extractors
+            for script in ancestorScripts.postScripts {
+                let (_, inheritedExts) = APIFormatCodec.parsePostmanTestScriptHints(script)
+                for e in inheritedExts where !allExtractors.contains(where: { $0.targetVariableName == e.targetVariableName && $0.expression == e.expression }) {
+                    allExtractors.append(e)
+                }
+            }
+            for extractor in allExtractors where extractor.isEnabled && !extractor.targetVariableName.isEmpty {
                 if let val = result.extractedVariables[extractor.targetVariableName] {
                     runtimeVars[extractor.targetVariableName] = val
                     switch extractor.scope {

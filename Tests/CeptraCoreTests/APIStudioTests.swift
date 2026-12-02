@@ -529,4 +529,228 @@ final class APIStudioTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(outcome.environments.count, spec.minEnvs, "Missing environments in \(fileURL.lastPathComponent)")
         }
     }
+
+    // MARK: - 7. Collection & Folder Scripts, Pinned Env, Recursive Tree Helpers & Legacy Decoding
+
+    func testCollectionAndFolderScriptsPinnedEnvAndLegacyDecoding() throws {
+        // 1. Legacy studio JSON without pinnedEnvironmentID or collection/folder scripts decodes safely
+        let legacyJSON = #"""
+        {
+          "version": 1,
+          "collections": [
+            {
+              "id": "11111111-1111-1111-1111-111111111111",
+              "name": "Legacy Collection",
+              "description": "Old format",
+              "sourceFormat": "ceptra",
+              "auth": { "kind": "none", "bearerToken": "", "basicUsername": "", "basicPassword": "", "apiKeyName": "X-API-Key", "apiKeyValue": "", "apiKeyIn": "header" },
+              "variables": [],
+              "folders": [
+                {
+                  "id": "22222222-2222-2222-2222-222222222222",
+                  "name": "Legacy Folder",
+                  "description": "",
+                  "auth": { "kind": "inherit", "bearerToken": "", "basicUsername": "", "basicPassword": "", "apiKeyName": "X-API-Key", "apiKeyValue": "", "apiKeyIn": "header" },
+                  "folders": [],
+                  "requests": []
+                }
+              ],
+              "requests": [],
+              "createdAt": "2026-01-01T00:00:00Z",
+              "updatedAt": "2026-01-01T00:00:00Z"
+            }
+          ],
+          "environments": []
+        }
+        """#
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        let decoded = try dec.decode(APIStudioWorkspaceData.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.collections.count, 1)
+        XCTAssertNil(decoded.collections[0].pinnedEnvironmentID)
+        XCTAssertEqual(decoded.collections[0].preRequestScript, "")
+        XCTAssertEqual(decoded.collections[0].postResponseScript, "")
+        XCTAssertEqual(decoded.collections[0].folders[0].preRequestScript, "")
+
+        // 2. Recursive allFolderIDs, updateFolder, inheritedAuthContext & ancestorScripts
+        let deepReq = APIRequestItem(name: "Deep Endpoint", method: .get, url: "{{baseUrl}}/deep", auth: .inherit)
+        let childFolder = APIFolder(
+            name: "Child",
+            auth: .inherit,
+            preRequestScript: "// child pre",
+            postResponseScript: "pm.test('Child 200', () => pm.response.to.have.status(200));",
+            requests: [deepReq]
+        )
+        let parentFolder = APIFolder(
+            name: "Parent",
+            auth: APIAuthConfig(kind: .apiKey, apiKeyName: "X-Folder-Key", apiKeyValue: "{{folderKey}}"),
+            preRequestScript: "// parent pre",
+            postResponseScript: "// parent post",
+            folders: [childFolder]
+        )
+        let pinnedEnv = APIEnvironment(name: "Staging", variables: [
+            APIEnvironmentVariable(key: "baseUrl", initialValue: "https://staging.example.com")
+        ])
+        var col = APICollection(
+            name: "Root API",
+            auth: APIAuthConfig(kind: .bearer, bearerToken: "{{rootToken}}"),
+            preRequestScript: "// root pre",
+            postResponseScript: "// root post",
+            pinnedEnvironmentID: pinnedEnv.id,
+            folders: [parentFolder]
+        )
+
+        XCTAssertEqual(Set(col.allFolderIDs()), Set([parentFolder.id, childFolder.id]))
+        XCTAssertEqual(col.ancestorPath(forFolderID: childFolder.id), ["Root API", "Parent", "Child"])
+
+        let inheritedForChild = try XCTUnwrap(col.inheritedAuthContext(forFolderID: childFolder.id))
+        XCTAssertEqual(inheritedForChild.auth.kind, .apiKey)
+        XCTAssertTrue(inheritedForChild.sourceName.contains("Parent"))
+
+        let inheritedForParent = try XCTUnwrap(col.inheritedAuthContext(forFolderID: parentFolder.id))
+        XCTAssertEqual(inheritedForParent.auth.kind, .bearer)
+        XCTAssertTrue(inheritedForParent.sourceName.contains("Root API"))
+
+        let scripts = col.ancestorScripts(forRequestID: deepReq.id)
+        XCTAssertEqual(scripts.preScripts, ["// root pre", "// parent pre", "// child pre"])
+        XCTAssertEqual(scripts.postScripts.count, 3)
+
+        // Update folder metadata/scripts without losing child requests
+        var editedChild = childFolder
+        editedChild.name = "Renamed Child"
+        editedChild.description = "Updated docs"
+        XCTAssertTrue(col.updateFolder(editedChild))
+        XCTAssertEqual(col.folder(withID: childFolder.id)?.name, "Renamed Child")
+        XCTAssertEqual(col.folder(withID: childFolder.id)?.requests.count, 1)
+
+        // 3. Postman v2.1 round-trip preserves collection & folder events (pre-request + test scripts)
+        let exported = try APIFormatCodec.exportPostmanCollectionV21(col)
+        let reimported = try APIFormatCodec.importData(exported, fileName: "roundtrip.postman_collection.json")
+        let roundCol = try XCTUnwrap(reimported.collections.first)
+        XCTAssertEqual(roundCol.preRequestScript, "// root pre")
+        XCTAssertEqual(roundCol.postResponseScript, "// root post")
+        XCTAssertEqual(roundCol.folders.first?.preRequestScript, "// parent pre")
+        XCTAssertEqual(roundCol.folders.first?.folders.first?.preRequestScript, "// child pre")
+
+        // 4. Pinned environment ID persists cleanly in APIStudioStore
+        let storeDir = try makeTempDir("api-pin-store")
+        let store = APIStudioStore()
+        store.save(APIStudioWorkspaceData(collections: [col], environments: [pinnedEnv], activeEnvironmentID: nil), workspaceRoot: storeDir)
+        let reloaded = store.load(workspaceRoot: storeDir)
+        XCTAssertEqual(reloaded.collections.first?.pinnedEnvironmentID, pinnedEnv.id)
+    }
+
+    // MARK: - 8. Resolved Variable Inspection, Shadowing & Source Attribution
+
+    func testVariableInspectionTracksSourcesPrecedenceSecretsAndUnresolved() throws {
+        let col = APICollection(
+            name: "Payments",
+            variables: [
+                APIKeyValueItem(key: "baseUrl", value: "https://col-default.example.com"),
+                APIKeyValueItem(key: "tenant", value: "acme")
+            ]
+        )
+        let env = APIEnvironment(
+            name: "Staging",
+            variables: [
+                APIEnvironmentVariable(key: "baseUrl", initialValue: "https://staging.example.com"),
+                APIEnvironmentVariable(key: "apiToken", initialValue: "", currentValue: "secret-123", isSecret: true)
+            ]
+        )
+        let req = APIRequestItem(
+            name: "Charge",
+            method: .post,
+            url: "{{baseUrl}}/v1/{{tenant}}/charges",
+            headers: [APIKeyValueItem(key: "X-Correlation", value: "{{$guid}}")],
+            auth: APIAuthConfig(kind: .bearer, bearerToken: "{{apiToken}}"),
+            body: APIBodyConfig(mode: .json, rawText: #"{"customer":"{{missingCustomer}}"}"#)
+        )
+
+        let referenced = APIVariableResolver.referencedVariableNames(in: req, effectiveAuth: req.auth)
+        XCTAssertEqual(referenced, ["baseUrl", "tenant", "$guid", "apiToken", "missingCustomer"])
+
+        let inspected = APIVariableResolver.inspectVariables(
+            collection: col,
+            environment: env,
+            isPinnedEnvironment: true,
+            request: req,
+            effectiveAuth: req.auth
+        )
+
+        // Unresolved variable is surfaced first
+        XCTAssertEqual(inspected.first?.key, "missingCustomer")
+        XCTAssertEqual(inspected.first?.source, .unresolved)
+        XCTAssertEqual(inspected.first?.isReferencedInRequest, true)
+
+        // baseUrl comes from Pinned Staging env and records shadowed collection source
+        let baseVar = try XCTUnwrap(inspected.first(where: { $0.key == "baseUrl" }))
+        XCTAssertEqual(baseVar.resolvedValue, "https://staging.example.com")
+        XCTAssertEqual(baseVar.source, .environment(id: env.id, name: "Staging", isPinned: true))
+        XCTAssertEqual(baseVar.shadowedSources, [.collection(id: col.id, name: "Payments")])
+
+        // Secret flag preserved on apiToken
+        let tokenVar = try XCTUnwrap(inspected.first(where: { $0.key == "apiToken" }))
+        XCTAssertTrue(tokenVar.isSecret)
+        XCTAssertEqual(tokenVar.resolvedValue, "secret-123")
+
+        // Dynamic $guid previewed cleanly
+        let guidVar = try XCTUnwrap(inspected.first(where: { $0.key == "$guid" }))
+        XCTAssertEqual(guidVar.source, .dynamicBuiltin)
+        XCTAssertFalse(guidVar.resolvedValue.isEmpty)
+    }
+
+    // MARK: - 9. Code Beautifier & Syntax Tokenization for Snippets & Payloads
+
+    func testCodeFormatterAndSyntaxTokenizerForJSONGraphQLJSXMLAndCurl() throws {
+        // Template-safe JSON beautify, validate & minify with unquoted {{var}}
+        let messyJSON = #"{"id":{{todoId}},"title":"Hello {{user}}","active":true}"#
+        XCTAssertNil(APICodeFormatter.validateJSON(messyJSON))
+        let prettyJSON = APICodeFormatter.beautify(messyJSON, language: .json)
+        XCTAssertTrue(prettyJSON.contains("\n"))
+        XCTAssertTrue(prettyJSON.contains("\"id\" : {{todoId}}") || prettyJSON.contains("\"id\": {{todoId}}"))
+        XCTAssertTrue(prettyJSON.contains("Hello {{user}}"))
+
+        let minified = APICodeFormatter.minifyJSON(prettyJSON)
+        XCTAssertFalse(minified.contains("\n"))
+        XCTAssertTrue(minified.contains("{{todoId}}"))
+        XCTAssertNotNil(APICodeFormatter.validateJSON("{invalid json"))
+
+        // GraphQL beautify
+        let messyGQL = "query GetCountry($code:ID!){country(code:$code){name emoji capital}}"
+        let prettyGQL = APICodeFormatter.beautify(messyGQL, language: .graphql)
+        XCTAssertTrue(prettyGQL.contains("query GetCountry($code: ID!) {"))
+        XCTAssertTrue(prettyGQL.contains("  country(code: $code) {"))
+        XCTAssertTrue(prettyGQL.contains("    name"))
+        XCTAssertTrue(prettyGQL.contains("    emoji"))
+
+        // JavaScript beautify
+        let messyJS = "pm.test('ok', () => { const data = pm.response.json(); pm.environment.set('id', data.id); });"
+        let prettyJS = APICodeFormatter.beautify(messyJS, language: .javascript)
+        XCTAssertTrue(prettyJS.contains("\n"))
+        XCTAssertTrue(prettyJS.contains("  const data = pm.response.json();"))
+
+        // XML beautify
+        let messyXML = "<root><item id=\"1\"><name>Widget</name></item></root>"
+        let prettyXML = APICodeFormatter.beautify(messyXML, language: .xml)
+        XCTAssertTrue(prettyXML.contains("\n  <item id=\"1\">"))
+
+        // cURL beautify
+        let singleCurl = "curl -X POST 'https://api.example.com/items' -H 'Accept: application/json' -H 'Authorization: Bearer tok' -d '{\"a\":1}'"
+        let prettyCurl = APICodeFormatter.beautify(singleCurl, language: .curl)
+        XCTAssertTrue(prettyCurl.contains("\\\n"))
+        XCTAssertTrue(prettyCurl.contains("  -H 'Accept: application/json'"))
+
+        // Syntax tokenizer spans for graphql, curl, and json
+        let gqlSpans = CodeSnapshotEngine.tokenize(code: prettyGQL, language: "graphql")
+        XCTAssertTrue(gqlSpans.contains(where: { $0.kind == .keyword }))
+        XCTAssertTrue(gqlSpans.contains(where: { $0.kind == .actor }))
+
+        let curlSpans = CodeSnapshotEngine.tokenize(code: prettyCurl, language: "curl")
+        XCTAssertTrue(curlSpans.contains(where: { $0.kind == .dsl }))
+        XCTAssertTrue(curlSpans.contains(where: { $0.kind == .keyword }))
+
+        let jsonSpans = CodeSnapshotEngine.tokenize(code: prettyJSON, language: "json")
+        XCTAssertTrue(jsonSpans.contains(where: { $0.kind == .property }))
+        XCTAssertTrue(jsonSpans.contains(where: { $0.kind == .string }))
+    }
 }

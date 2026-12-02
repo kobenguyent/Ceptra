@@ -378,6 +378,8 @@ public struct APIFolder: Identifiable, Codable, Equatable, Hashable, Sendable {
     public var name: String
     public var description: String
     public var auth: APIAuthConfig
+    public var preRequestScript: String
+    public var postResponseScript: String
     public var folders: [APIFolder]
     public var requests: [APIRequestItem]
 
@@ -386,6 +388,8 @@ public struct APIFolder: Identifiable, Codable, Equatable, Hashable, Sendable {
         name: String = "New Folder",
         description: String = "",
         auth: APIAuthConfig = .inherit,
+        preRequestScript: String = "",
+        postResponseScript: String = "",
         folders: [APIFolder] = [],
         requests: [APIRequestItem] = []
     ) {
@@ -393,12 +397,39 @@ public struct APIFolder: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.name = name
         self.description = description
         self.auth = auth
+        self.preRequestScript = preRequestScript
+        self.postResponseScript = postResponseScript
         self.folders = folders
         self.requests = requests
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, name, description, auth, preRequestScript, postResponseScript, folders, requests
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "New Folder"
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        auth = try c.decodeIfPresent(APIAuthConfig.self, forKey: .auth) ?? .inherit
+        preRequestScript = try c.decodeIfPresent(String.self, forKey: .preRequestScript) ?? ""
+        postResponseScript = try c.decodeIfPresent(String.self, forKey: .postResponseScript) ?? ""
+        folders = try c.decodeIfPresent([APIFolder].self, forKey: .folders) ?? []
+        requests = try c.decodeIfPresent([APIRequestItem].self, forKey: .requests) ?? []
+    }
+
     public var totalRequestCount: Int {
         requests.count + folders.reduce(0) { $0 + $1.totalRequestCount }
+    }
+
+    public var hasScripts: Bool {
+        !preRequestScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !postResponseScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public func allFolderIDs() -> [UUID] {
+        [id] + folders.flatMap { $0.allFolderIDs() }
     }
 
     public func flattenedRequests(inheritedAuth: APIAuthConfig) -> [(request: APIRequestItem, effectiveAuth: APIAuthConfig, folderPath: String)] {
@@ -427,6 +458,84 @@ public struct APIFolder: Identifiable, Codable, Equatable, Hashable, Sendable {
             }
         }
         return nil
+    }
+
+    public func inheritedAuthContext(
+        forFolderID targetID: UUID,
+        parentAuth: APIAuthConfig,
+        parentSource: String
+    ) -> (auth: APIAuthConfig, sourceName: String)? {
+        if id == targetID {
+            return (parentAuth, parentSource)
+        }
+        let nextAuth = auth.kind == .inherit ? parentAuth : auth
+        let nextSource = auth.kind == .inherit ? parentSource : "Folder \"\(name)\""
+        for sub in folders {
+            if let found = sub.inheritedAuthContext(forFolderID: targetID, parentAuth: nextAuth, parentSource: nextSource) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    public func inheritedAuthContext(
+        forRequestID targetID: UUID,
+        parentAuth: APIAuthConfig,
+        parentSource: String
+    ) -> (auth: APIAuthConfig, sourceName: String)? {
+        let nextAuth = auth.kind == .inherit ? parentAuth : auth
+        let nextSource = auth.kind == .inherit ? parentSource : "Folder \"\(name)\""
+        if requests.contains(where: { $0.id == targetID }) {
+            return (nextAuth, nextSource)
+        }
+        for sub in folders {
+            if let found = sub.inheritedAuthContext(forRequestID: targetID, parentAuth: nextAuth, parentSource: nextSource) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    public func ancestorScripts(forRequestID targetID: UUID) -> (preScripts: [String], postScripts: [String])? {
+        let pre = preRequestScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [] : [preRequestScript]
+        let post = postResponseScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [] : [postResponseScript]
+        if requests.contains(where: { $0.id == targetID }) {
+            return (pre, post)
+        }
+        for sub in folders {
+            if let child = sub.ancestorScripts(forRequestID: targetID) {
+                return (pre + child.preScripts, post + child.postScripts)
+            }
+        }
+        return nil
+    }
+
+    public func ancestorPath(forFolderID targetID: UUID) -> [String]? {
+        if id == targetID { return [name] }
+        for sub in folders {
+            if let path = sub.ancestorPath(forFolderID: targetID) {
+                return [name] + path
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    public mutating func updateFolder(_ updated: APIFolder) -> Bool {
+        if id == updated.id {
+            name = updated.name
+            description = updated.description
+            auth = updated.auth
+            preRequestScript = updated.preRequestScript
+            postResponseScript = updated.postResponseScript
+            return true
+        }
+        for idx in folders.indices {
+            if folders[idx].updateFolder(updated) {
+                return true
+            }
+        }
+        return false
     }
 
     @discardableResult
@@ -531,6 +640,9 @@ public struct APICollection: Identifiable, Codable, Equatable, Hashable, Sendabl
     public var sourceFormat: APISourceFormat
     public var auth: APIAuthConfig
     public var variables: [APIKeyValueItem]
+    public var preRequestScript: String
+    public var postResponseScript: String
+    public var pinnedEnvironmentID: UUID?
     public var folders: [APIFolder]
     public var requests: [APIRequestItem]
     public var createdAt: Date
@@ -543,6 +655,9 @@ public struct APICollection: Identifiable, Codable, Equatable, Hashable, Sendabl
         sourceFormat: APISourceFormat = .ceptra,
         auth: APIAuthConfig = .none,
         variables: [APIKeyValueItem] = [],
+        preRequestScript: String = "",
+        postResponseScript: String = "",
+        pinnedEnvironmentID: UUID? = nil,
         folders: [APIFolder] = [],
         requests: [APIRequestItem] = [],
         createdAt: Date = Date(),
@@ -554,14 +669,106 @@ public struct APICollection: Identifiable, Codable, Equatable, Hashable, Sendabl
         self.sourceFormat = sourceFormat
         self.auth = auth
         self.variables = variables
+        self.preRequestScript = preRequestScript
+        self.postResponseScript = postResponseScript
+        self.pinnedEnvironmentID = pinnedEnvironmentID
         self.folders = folders
         self.requests = requests
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, name, description, sourceFormat, auth, variables, preRequestScript, postResponseScript, pinnedEnvironmentID, folders, requests, createdAt, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "New Collection"
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        sourceFormat = try c.decodeIfPresent(APISourceFormat.self, forKey: .sourceFormat) ?? .ceptra
+        auth = try c.decodeIfPresent(APIAuthConfig.self, forKey: .auth) ?? .none
+        variables = try c.decodeIfPresent([APIKeyValueItem].self, forKey: .variables) ?? []
+        preRequestScript = try c.decodeIfPresent(String.self, forKey: .preRequestScript) ?? ""
+        postResponseScript = try c.decodeIfPresent(String.self, forKey: .postResponseScript) ?? ""
+        pinnedEnvironmentID = try c.decodeIfPresent(UUID.self, forKey: .pinnedEnvironmentID)
+        folders = try c.decodeIfPresent([APIFolder].self, forKey: .folders) ?? []
+        requests = try c.decodeIfPresent([APIRequestItem].self, forKey: .requests) ?? []
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    }
+
     public var totalRequestCount: Int {
         requests.count + folders.reduce(0) { $0 + $1.totalRequestCount }
+    }
+
+    public var hasScripts: Bool {
+        !preRequestScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !postResponseScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public func allFolderIDs() -> [UUID] {
+        folders.flatMap { $0.allFolderIDs() }
+    }
+
+    public func inheritedAuthContext(forFolderID targetID: UUID) -> (auth: APIAuthConfig, sourceName: String)? {
+        let baseAuth = auth.kind == .inherit ? APIAuthConfig.none : auth
+        let baseSource = "Collection \"\(name)\""
+        for folder in folders {
+            if let found = folder.inheritedAuthContext(forFolderID: targetID, parentAuth: baseAuth, parentSource: baseSource) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    public func inheritedAuthContext(forRequestID targetID: UUID) -> (auth: APIAuthConfig, sourceName: String)? {
+        let baseAuth = auth.kind == .inherit ? APIAuthConfig.none : auth
+        let baseSource = "Collection \"\(name)\""
+        if requests.contains(where: { $0.id == targetID }) {
+            return (baseAuth, baseSource)
+        }
+        for folder in folders {
+            if let found = folder.inheritedAuthContext(forRequestID: targetID, parentAuth: baseAuth, parentSource: baseSource) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    public func ancestorScripts(forRequestID targetID: UUID) -> (preScripts: [String], postScripts: [String]) {
+        let colPre = preRequestScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [] : [preRequestScript]
+        let colPost = postResponseScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? [] : [postResponseScript]
+        if requests.contains(where: { $0.id == targetID }) {
+            return (colPre, colPost)
+        }
+        for folder in folders {
+            if let folderScripts = folder.ancestorScripts(forRequestID: targetID) {
+                return (colPre + folderScripts.preScripts, colPost + folderScripts.postScripts)
+            }
+        }
+        return (colPre, colPost)
+    }
+
+    public func ancestorPath(forFolderID targetID: UUID) -> [String] {
+        for folder in folders {
+            if let path = folder.ancestorPath(forFolderID: targetID) {
+                return [name] + path
+            }
+        }
+        return [name]
+    }
+
+    @discardableResult
+    public mutating func updateFolder(_ updated: APIFolder) -> Bool {
+        for idx in folders.indices {
+            if folders[idx].updateFolder(updated) {
+                updatedAt = Date()
+                return true
+            }
+        }
+        return false
     }
 
     public func flattenedRequests() -> [(request: APIRequestItem, effectiveAuth: APIAuthConfig, folderPath: String)] {

@@ -19,6 +19,11 @@ struct APIStudioView: View {
 
     @State private var showingEnvironmentSheet: Bool = false
     @State private var showingImportCurlSheet: Bool = false
+    @State private var showingVariablesPopover: Bool = false
+    @State private var variablesPopoverInitialSearch: String = ""
+    @State private var snippetDraftText: String = ""
+    @State private var snippetDraftContextKey: String = ""
+    @State private var snippetHasManualEdits: Bool = false
     @State private var renameTarget: RenameTarget? = nil
     @State private var renameDraft: String = ""
 
@@ -92,13 +97,8 @@ struct APIStudioView: View {
                         onDoubleClick: { sidebarWidth = 248 }
                     )
 
-                    if let ctx = appState.selectedAPIRequestContext {
-                        requestAndResponseStage(collection: ctx.collection, request: ctx.request, effectiveAuth: ctx.effectiveAuth)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        emptyWorkspaceStage
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
+                    mainStageView
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
@@ -149,6 +149,161 @@ struct APIStudioView: View {
         }
     }
 
+    @ViewBuilder
+    private var mainStageView: some View {
+        switch appState.apiSelectionTarget {
+        case .collection(let cid):
+            if let col = appState.apiCollections.first(where: { $0.id == cid }) {
+                containerStageWithOptionalRunner {
+                    APICollectionEditorView(
+                        collection: col,
+                        onRunCollection: {
+                            showCollectionRunnerPane = true
+                            appState.runAPICollection(collectionID: col.id)
+                        },
+                        onAddRequest: {
+                            expandedCollectionIDs.insert(col.id)
+                            _ = appState.addAPIRequest(inCollection: col.id)
+                        },
+                        onAddFolder: {
+                            expandedCollectionIDs.insert(col.id)
+                            if let f = appState.addAPIFolder(inCollection: col.id) {
+                                expandedFolderIDs.insert(f.id)
+                            }
+                        },
+                        onOpenEnvironmentManager: {
+                            showingEnvironmentSheet = true
+                        }
+                    )
+                }
+            } else {
+                emptyWorkspaceStage
+            }
+
+        case .folder:
+            if let fctx = appState.selectedAPIFolderContext {
+                containerStageWithOptionalRunner {
+                    APIFolderEditorView(
+                        collection: fctx.collection,
+                        folder: fctx.folder,
+                        breadcrumb: fctx.breadcrumb,
+                        inheritedAuth: fctx.inheritedAuth,
+                        inheritedAuthSource: fctx.inheritedAuthSource,
+                        onSelectCollection: {
+                            appState.selectAPICollection(id: fctx.collection.id)
+                        },
+                        onRunFolder: {
+                            showCollectionRunnerPane = true
+                            appState.runAPICollection(collectionID: fctx.collection.id, folderID: fctx.folder.id)
+                        },
+                        onAddRequest: {
+                            expandedCollectionIDs.insert(fctx.collection.id)
+                            expandedFolderIDs.insert(fctx.folder.id)
+                            _ = appState.addAPIRequest(inCollection: fctx.collection.id, folderID: fctx.folder.id)
+                        },
+                        onAddSubfolder: {
+                            expandedCollectionIDs.insert(fctx.collection.id)
+                            expandedFolderIDs.insert(fctx.folder.id)
+                            if let sub = appState.addAPIFolder(inCollection: fctx.collection.id, parentFolderID: fctx.folder.id) {
+                                expandedFolderIDs.insert(sub.id)
+                            }
+                        }
+                    )
+                }
+            } else {
+                emptyWorkspaceStage
+            }
+
+        case .request, .none:
+            if let ctx = appState.selectedAPIRequestContext {
+                requestAndResponseStage(collection: ctx.collection, request: ctx.request, effectiveAuth: ctx.effectiveAuth)
+            } else if let col = appState.selectedAPICollection {
+                containerStageWithOptionalRunner {
+                    APICollectionEditorView(
+                        collection: col,
+                        onRunCollection: {
+                            showCollectionRunnerPane = true
+                            appState.runAPICollection(collectionID: col.id)
+                        },
+                        onAddRequest: {
+                            expandedCollectionIDs.insert(col.id)
+                            _ = appState.addAPIRequest(inCollection: col.id)
+                        },
+                        onAddFolder: {
+                            expandedCollectionIDs.insert(col.id)
+                            if let f = appState.addAPIFolder(inCollection: col.id) {
+                                expandedFolderIDs.insert(f.id)
+                            }
+                        },
+                        onOpenEnvironmentManager: {
+                            showingEnvironmentSheet = true
+                        }
+                    )
+                }
+            } else {
+                emptyWorkspaceStage
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func containerStageWithOptionalRunner<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        let builtContent = content()
+        let hasRunner = showCollectionRunnerPane && (appState.apiCollectionRunSummary != nil || appState.apiCollectionRunProgress != nil)
+        if hasRunner {
+            GeometryReader { geo in
+                let minResp: CGFloat = 170
+                let maxResp = max(minResp, geo.size.height - 220)
+                let effResp = min(max(responseHeight, minResp), maxResp)
+
+                VStack(spacing: 0) {
+                    builtContent
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    CeptraSplitResizeHandle(
+                        axis: .vertical,
+                        cursorDirection: .both,
+                        onDragStart: { responseDragStart = effResp },
+                        onDragChanged: { delta in
+                            responseHeight = min(max(responseDragStart - delta, minResp), maxResp)
+                        },
+                        onDragEnd: {},
+                        onDoubleClick: { responseHeight = 260 }
+                    )
+
+                    VStack(spacing: 0) {
+                        HStack {
+                            Label("Collection Runner", systemImage: "play.circle.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(CeptraTheme.textPrimary)
+                            Spacer()
+                            Button {
+                                showCollectionRunnerPane = false
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(CeptraTheme.textMuted)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .background(CeptraTheme.sidebarBG)
+                        .overlay(alignment: .bottom) {
+                            Rectangle().fill(CeptraTheme.border).frame(height: 1)
+                        }
+
+                        collectionRunnerView
+                    }
+                    .frame(height: effResp)
+                    .background(CeptraTheme.canvasBG)
+                }
+            }
+        } else {
+            builtContent
+        }
+    }
+
     private func defaultSnippetLanguageForFramework() -> APICodeSnippetLanguage {
         switch appState.activeFramework {
         case .codeceptJS: return .codeceptJS
@@ -160,9 +315,37 @@ struct APIStudioView: View {
     private func syncDefaultExpansion() {
         for col in appState.apiCollections {
             expandedCollectionIDs.insert(col.id)
-            for f in col.folders {
-                expandedFolderIDs.insert(f.id)
+            for fid in col.allFolderIDs() {
+                expandedFolderIDs.insert(fid)
             }
+        }
+    }
+
+    private func expandAllCollections() {
+        for col in appState.apiCollections {
+            expandedCollectionIDs.insert(col.id)
+            for fid in col.allFolderIDs() {
+                expandedFolderIDs.insert(fid)
+            }
+        }
+    }
+
+    private func collapseAllCollections() {
+        expandedCollectionIDs.removeAll()
+        expandedFolderIDs.removeAll()
+    }
+
+    private func expandCollectionSubtree(_ col: APICollection) {
+        expandedCollectionIDs.insert(col.id)
+        for fid in col.allFolderIDs() {
+            expandedFolderIDs.insert(fid)
+        }
+    }
+
+    private func collapseCollectionSubtree(_ col: APICollection) {
+        expandedCollectionIDs.remove(col.id)
+        for fid in col.allFolderIDs() {
+            expandedFolderIDs.remove(fid)
         }
     }
 
@@ -283,7 +466,7 @@ struct APIStudioView: View {
                 } else {
                     Text("Select a collection to export")
                 }
-                if let env = appState.activeAPIEnvironment {
+                if let env = appState.activeAPIEffectiveEnvironment.environment {
                     Divider()
                     Section("Export Environment \"\(env.name)\" (Secrets Redacted)") {
                         ForEach(APIExportEnvironmentFormat.allCases) { fmt in
@@ -307,21 +490,76 @@ struct APIStudioView: View {
 
             Spacer(minLength: 8)
 
-            // Active Environment Picker + Manager
+            // Active / Pinned Environment Picker + Resolved Variables Inspector + Manager
+            let effectiveEnvCtx = appState.activeAPIEffectiveEnvironment
+            let selectedCol = appState.selectedAPICollection
+            let currentReqCtx = appState.selectedAPIRequestContext
+            let inspectedVars = APIVariableResolver.inspectVariables(
+                collection: selectedCol,
+                environment: effectiveEnvCtx.environment,
+                isPinnedEnvironment: effectiveEnvCtx.isPinned,
+                request: currentReqCtx?.request,
+                effectiveAuth: currentReqCtx?.effectiveAuth
+            )
+            let unresolvedVarCount = inspectedVars.filter { $0.source == .unresolved }.count
+
             HStack(spacing: 4) {
                 Menu {
-                    Button {
-                        appState.apiActiveEnvironmentID = nil
-                        appState.saveAPIStudio()
-                    } label: {
-                        if appState.apiActiveEnvironmentID == nil {
-                            Label("No Environment", systemImage: "checkmark")
-                        } else {
-                            Text("No Environment")
+                    if let col = selectedCol {
+                        if effectiveEnvCtx.isPinned, let pinnedEnv = effectiveEnvCtx.environment {
+                            Section("Pinned to \"\(col.name)\"") {
+                                Button {
+                                    appState.pinEnvironment(nil, forCollection: col.id)
+                                } label: {
+                                    Label("Unpin \"\(pinnedEnv.name)\" (Use Global)", systemImage: "pin.slash")
+                                }
+                                Menu("Pin Different Environment") {
+                                    ForEach(appState.apiEnvironments) { env in
+                                        Button {
+                                            appState.pinEnvironment(env.id, forCollection: col.id)
+                                        } label: {
+                                            if col.pinnedEnvironmentID == env.id {
+                                                Label(env.name, systemImage: "checkmark")
+                                            } else {
+                                                Text(env.name)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Divider()
+                        } else if !appState.apiEnvironments.isEmpty {
+                            Section("Pin Environment to \"\(col.name)\"") {
+                                if let activeEnv = appState.activeAPIEnvironment {
+                                    Button {
+                                        appState.pinEnvironment(activeEnv.id, forCollection: col.id)
+                                    } label: {
+                                        Label("Pin \"\(activeEnv.name)\" to \"\(col.name)\"", systemImage: "pin")
+                                    }
+                                }
+                                Menu("Pin Environment…") {
+                                    ForEach(appState.apiEnvironments) { env in
+                                        Button(env.name) {
+                                            appState.pinEnvironment(env.id, forCollection: col.id)
+                                        }
+                                    }
+                                }
+                            }
+                            Divider()
                         }
                     }
-                    if !appState.apiEnvironments.isEmpty {
-                        Divider()
+
+                    Section("Global Active Environment") {
+                        Button {
+                            appState.apiActiveEnvironmentID = nil
+                            appState.saveAPIStudio()
+                        } label: {
+                            if appState.apiActiveEnvironmentID == nil {
+                                Label("No Environment", systemImage: "checkmark")
+                            } else {
+                                Text("No Environment")
+                            }
+                        }
                         ForEach(appState.apiEnvironments) { env in
                             Button {
                                 appState.apiActiveEnvironmentID = env.id
@@ -344,10 +582,16 @@ struct APIStudioView: View {
                     }
                 } label: {
                     HStack(spacing: 5) {
-                        Circle()
-                            .fill(appState.activeAPIEnvironment != nil ? CeptraTheme.success : CeptraTheme.textMuted)
-                            .frame(width: 6, height: 6)
-                        Text(appState.activeAPIEnvironment?.name ?? "No Environment")
+                        if effectiveEnvCtx.isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(CeptraTheme.accentWarm)
+                        } else {
+                            Circle()
+                                .fill(effectiveEnvCtx.environment != nil ? CeptraTheme.success : CeptraTheme.textMuted)
+                                .frame(width: 6, height: 6)
+                        }
+                        Text(effectiveEnvCtx.environment?.name ?? "No Environment")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(CeptraTheme.textPrimary)
                             .lineLimit(1)
@@ -357,12 +601,66 @@ struct APIStudioView: View {
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4.5)
-                    .background(CeptraTheme.canvasBG, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(CeptraTheme.border, lineWidth: 1))
+                    .background(
+                        effectiveEnvCtx.isPinned ? CeptraTheme.accentWarm.opacity(0.10) : CeptraTheme.canvasBG,
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(effectiveEnvCtx.isPinned ? CeptraTheme.accentWarm.opacity(0.45) : CeptraTheme.border, lineWidth: 1)
+                    )
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
+                .help(effectiveEnvCtx.isPinned
+                      ? "Pinned environment for \"\(selectedCol?.name ?? "")\" — click to unpin or switch"
+                      : "Active environment — click to switch or pin to current collection")
+
+                // Resolved Variables Inspector & Inline Editor Popover Button
+                Button {
+                    variablesPopoverInitialSearch = ""
+                    showingVariablesPopover.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "curlybraces")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(unresolvedVarCount > 0 ? CeptraTheme.warning : CeptraTheme.cyan)
+                        Text("\(inspectedVars.count)")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(unresolvedVarCount > 0 ? CeptraTheme.warning : CeptraTheme.textSecondary)
+                        if unresolvedVarCount > 0 {
+                            Circle()
+                                .fill(CeptraTheme.warning)
+                                .frame(width: 5, height: 5)
+                        }
+                    }
+                    .padding(.horizontal, 7)
+                    .frame(height: 24)
+                    .background(
+                        unresolvedVarCount > 0 ? CeptraTheme.warning.opacity(0.12) : CeptraTheme.hoverBG,
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(unresolvedVarCount > 0 ? CeptraTheme.warning.opacity(0.45) : Color.clear, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Preview & Inline-Edit Resolved Variables (\(inspectedVars.count) in scope\(unresolvedVarCount > 0 ? ", \(unresolvedVarCount) unresolved" : ""))")
+                .popover(isPresented: $showingVariablesPopover, arrowEdge: .bottom) {
+                    APIResolvedVariablesPopover(
+                        collection: selectedCol,
+                        request: currentReqCtx?.request,
+                        effectiveAuth: currentReqCtx?.effectiveAuth,
+                        initialSearch: variablesPopoverInitialSearch,
+                        onOpenEnvironmentManager: {
+                            showingVariablesPopover = false
+                            showingEnvironmentSheet = true
+                        }
+                    )
+                    .environmentObject(appState)
+                }
 
                 Button {
                     showingEnvironmentSheet = true
@@ -508,6 +806,43 @@ struct APIStudioView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
+                // Collections Section Sub-Header with Expand All / Collapse All
+                HStack(spacing: 4) {
+                    Text("COLLECTIONS (\(appState.apiCollections.count))")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .tracking(0.5)
+                        .foregroundStyle(CeptraTheme.textMuted)
+                    Spacer()
+                    Button {
+                        expandAllCollections()
+                    } label: {
+                        Image(systemName: "rectangle.expand.vertical")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(CeptraTheme.textSecondary)
+                            .frame(width: 22, height: 20)
+                            .background(CeptraTheme.hoverBG.opacity(0.75), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Expand All Collections & Folders")
+
+                    Button {
+                        collapseAllCollections()
+                    } label: {
+                        Image(systemName: "rectangle.compress.vertical")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(CeptraTheme.textSecondary)
+                            .frame(width: 22, height: 20)
+                            .background(CeptraTheme.hoverBG.opacity(0.75), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Collapse All Collections & Folders")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(CeptraTheme.border.opacity(0.6)).frame(height: 1)
+                }
+
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(appState.apiCollections) { col in
@@ -524,46 +859,122 @@ struct APIStudioView: View {
     @ViewBuilder
     private func collectionTreeSection(_ col: APICollection) -> some View {
         let isExpanded = expandedCollectionIDs.contains(col.id) || !searchText.isEmpty
-        let isSelectedCol = appState.apiSelectedCollectionID == col.id
+        let isCollectionActive = appState.apiSelectionTarget == .collection(col.id)
+        let isOwningCollection = appState.apiSelectedCollectionID == col.id
+        let pinnedEnv = col.pinnedEnvironmentID.flatMap { pid in appState.apiEnvironments.first(where: { $0.id == pid }) }
+        let hasCustomAuth = col.auth.kind != .none && col.auth.kind != .inherit
 
         VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: 5) {
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(CeptraTheme.textMuted)
-                    .frame(width: 12)
-                Image(systemName: "shippingbox")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(isSelectedCol ? CeptraTheme.cyan : CeptraTheme.textSecondary)
-                Text(col.name)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(CeptraTheme.textPrimary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Text("\(col.totalRequestCount)")
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                    .foregroundStyle(CeptraTheme.textMuted)
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 5)
-            .background(isSelectedCol ? CeptraTheme.hoverBG.opacity(0.6) : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .contentShape(Rectangle())
-            .onTapGesture {
-                appState.apiSelectedCollectionID = col.id
-                if expandedCollectionIDs.contains(col.id) {
-                    expandedCollectionIDs.remove(col.id)
-                } else {
-                    expandedCollectionIDs.insert(col.id)
+            HStack(spacing: 4) {
+                Button {
+                    if expandedCollectionIDs.contains(col.id) {
+                        expandedCollectionIDs.remove(col.id)
+                    } else {
+                        expandedCollectionIDs.insert(col.id)
+                    }
+                } label: {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(CeptraTheme.textMuted)
+                        .frame(width: 16, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(isExpanded ? "Collapse collection" : "Expand collection")
+
+                HStack(spacing: 5) {
+                    Image(systemName: isCollectionActive ? "shippingbox.fill" : "shippingbox")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle((isCollectionActive || isOwningCollection) ? CeptraTheme.cyan : CeptraTheme.textSecondary)
+                    Text(col.name)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(CeptraTheme.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+
+                    if let pinnedEnv {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(CeptraTheme.accentWarm)
+                            .help("Pinned Environment: \(pinnedEnv.name)")
+                    }
+                    if hasCustomAuth {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 8.5))
+                            .foregroundStyle(CeptraTheme.success)
+                            .help("Collection Auth: \(col.auth.kind.displayName)")
+                    }
+                    if col.hasScripts {
+                        Image(systemName: "chevron.left.forwardslash.chevron.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(CeptraTheme.violet)
+                            .help("Collection scripts configured")
+                    }
+                    Text("\(col.totalRequestCount)")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(CeptraTheme.textMuted)
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    appState.selectAPICollection(id: col.id)
                 }
             }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 5)
+            .background(
+                isCollectionActive ? CeptraTheme.activeBG : (isOwningCollection ? CeptraTheme.hoverBG.opacity(0.45) : Color.clear),
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
             .contextMenu {
+                Button("Configure Collection (Auth, Vars, Scripts)") {
+                    appState.selectAPICollection(id: col.id)
+                }
+                Menu("Pin Environment") {
+                    Button {
+                        appState.pinEnvironment(nil, forCollection: col.id)
+                    } label: {
+                        if col.pinnedEnvironmentID == nil {
+                            Label("Use Global Active Environment", systemImage: "checkmark")
+                        } else {
+                            Text("Use Global Active Environment")
+                        }
+                    }
+                    if !appState.apiEnvironments.isEmpty {
+                        Divider()
+                        ForEach(appState.apiEnvironments) { env in
+                            Button {
+                                appState.pinEnvironment(env.id, forCollection: col.id)
+                            } label: {
+                                if col.pinnedEnvironmentID == env.id {
+                                    Label(env.name, systemImage: "checkmark")
+                                } else {
+                                    Text(env.name)
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("Manage Environments…") {
+                        showingEnvironmentSheet = true
+                    }
+                }
+                Divider()
                 Button("New Request") {
                     expandedCollectionIDs.insert(col.id)
                     _ = appState.addAPIRequest(inCollection: col.id)
                 }
                 Button("New Folder") {
                     expandedCollectionIDs.insert(col.id)
-                    appState.addAPIFolder(inCollection: col.id)
+                    if let created = appState.addAPIFolder(inCollection: col.id) {
+                        expandedFolderIDs.insert(created.id)
+                    }
+                }
+                Divider()
+                Button("Expand All in Collection") {
+                    expandCollectionSubtree(col)
+                }
+                Button("Collapse Collection") {
+                    collapseCollectionSubtree(col)
                 }
                 Divider()
                 Button("Run Collection") {
@@ -573,7 +984,6 @@ struct APIStudioView: View {
                 Button("Generate \(appState.activeFramework.displayName) Test Suite…") {
                     appState.generateAutomatedTestSuiteFile(from: col)
                 }
-                Divider()
                 Menu("Export Collection") {
                     ForEach(APIExportCollectionFormat.allCases) { fmt in
                         Button(fmt.rawValue) {
@@ -607,44 +1017,75 @@ struct APIStudioView: View {
 
     private func folderTreeNode(_ folder: APIFolder, inCollection col: APICollection, depth: Int) -> AnyView {
         let isExpanded = expandedFolderIDs.contains(folder.id) || !searchText.isEmpty
+        let isSelectedFolder = appState.apiSelectionTarget == .folder(collectionID: col.id, folderID: folder.id)
+        let hasOverrideAuth = folder.auth.kind != .inherit && folder.auth.kind != .none
+
         return AnyView(
             VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Color.clear.frame(width: CGFloat(depth * 12), height: 1)
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(CeptraTheme.textMuted)
-                        .frame(width: 10)
-                    Image(systemName: "folder")
-                        .font(.system(size: 11))
-                        .foregroundStyle(CeptraTheme.accentWarm)
-                    Text(folder.name)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(CeptraTheme.textSecondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text("\(folder.totalRequestCount)")
-                        .font(.system(size: 9.5, design: .monospaced))
-                        .foregroundStyle(CeptraTheme.textMuted)
-                }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    if expandedFolderIDs.contains(folder.id) {
-                        expandedFolderIDs.remove(folder.id)
-                    } else {
-                        expandedFolderIDs.insert(folder.id)
+                    Button {
+                        if expandedFolderIDs.contains(folder.id) {
+                            expandedFolderIDs.remove(folder.id)
+                        } else {
+                            expandedFolderIDs.insert(folder.id)
+                        }
+                    } label: {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(CeptraTheme.textMuted)
+                            .frame(width: 14, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    HStack(spacing: 5) {
+                        Image(systemName: isSelectedFolder ? "folder.fill" : "folder")
+                            .font(.system(size: 11))
+                            .foregroundStyle(CeptraTheme.accentWarm)
+                        Text(folder.name)
+                            .font(.system(size: 11.5, weight: isSelectedFolder ? .semibold : .medium))
+                            .foregroundStyle(isSelectedFolder ? CeptraTheme.textPrimary : CeptraTheme.textSecondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if hasOverrideAuth {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 8.5))
+                                .foregroundStyle(CeptraTheme.success)
+                                .help("Folder Auth: \(folder.auth.kind.displayName)")
+                        }
+                        if folder.hasScripts {
+                            Image(systemName: "chevron.left.forwardslash.chevron.right")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(CeptraTheme.violet)
+                                .help("Folder scripts configured")
+                        }
+                        Text("\(folder.totalRequestCount)")
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(CeptraTheme.textMuted)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        appState.selectAPIFolder(id: folder.id, inCollection: col.id)
                     }
                 }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 4)
+                .background(isSelectedFolder ? CeptraTheme.activeBG : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .contextMenu {
+                    Button("Configure Folder (Auth & Scripts)") {
+                        appState.selectAPIFolder(id: folder.id, inCollection: col.id)
+                    }
+                    Divider()
                     Button("New Request in Folder") {
                         expandedFolderIDs.insert(folder.id)
                         _ = appState.addAPIRequest(inCollection: col.id, folderID: folder.id)
                     }
                     Button("New Subfolder") {
                         expandedFolderIDs.insert(folder.id)
-                        appState.addAPIFolder(inCollection: col.id, parentFolderID: folder.id)
+                        if let sub = appState.addAPIFolder(inCollection: col.id, parentFolderID: folder.id) {
+                            expandedFolderIDs.insert(sub.id)
+                        }
                     }
                     Divider()
                     Button("Run Folder") {
@@ -674,7 +1115,8 @@ struct APIStudioView: View {
     }
 
     private func requestTreeRow(_ req: APIRequestItem, inCollection col: APICollection, depth: Int) -> some View {
-        let isSelected = appState.apiSelectedRequestID == req.id
+        let isSelected = appState.apiSelectionTarget == .request(collectionID: col.id, requestID: req.id)
+            || (appState.apiSelectionTarget == nil && appState.apiSelectedRequestID == req.id)
         return HStack(spacing: 6) {
             Color.clear.frame(width: CGFloat(depth * 12 + 4), height: 1)
             Text(shortMethodLabel(req.method))
@@ -704,7 +1146,8 @@ struct APIStudioView: View {
             }
             Button("Copy as cURL") {
                 let auth = col.request(withID: req.id)?.effectiveAuth ?? req.auth
-                let vars = APIVariableResolver.mergedVariables(collection: col, environment: appState.activeAPIEnvironment)
+                let effEnv = appState.effectiveAPIEnvironment(for: col).environment
+                let vars = APIVariableResolver.mergedVariables(collection: col, environment: effEnv)
                 let curl = APICodeGenerator.snippet(for: req, effectiveAuth: auth, variables: vars, language: .curl)
                 appState.copyTextToPasteboard(curl, label: "cURL command")
             }
@@ -739,12 +1182,21 @@ struct APIStudioView: View {
         request: APIRequestItem,
         effectiveAuth: APIAuthConfig
     ) -> some View {
-        let mergedVars = APIVariableResolver.mergedVariables(collection: collection, environment: appState.activeAPIEnvironment)
+        let effEnvCtx = appState.effectiveAPIEnvironment(for: collection)
+        let mergedVars = APIVariableResolver.mergedVariables(collection: collection, environment: effEnvCtx.environment)
         let resolvedURL = APIVariableResolver.resolve(
             APIFormatCodec.composeRawURL(baseURL: request.url, queryParams: request.queryParams),
             variables: mergedVars
         )
-        let missingVars = APIVariableResolver.unresolvedVariableNames(in: request.url, variables: mergedVars)
+        let inspectedVars = APIVariableResolver.inspectVariables(
+            collection: collection,
+            environment: effEnvCtx.environment,
+            isPinnedEnvironment: effEnvCtx.isPinned,
+            request: request,
+            effectiveAuth: effectiveAuth
+        )
+        let referencedVars = inspectedVars.filter(\.isReferencedInRequest)
+        let missingVars = referencedVars.filter { $0.source == .unresolved }.map(\.key)
 
         return GeometryReader { geo in
             let minResp: CGFloat = 170
@@ -767,6 +1219,25 @@ struct APIStudioView: View {
                         .foregroundStyle(CeptraTheme.textPrimary)
 
                         Spacer(minLength: 8)
+
+                        if let env = effEnvCtx.environment, effEnvCtx.isPinned {
+                            Button {
+                                appState.selectAPICollection(id: collection.id)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "pin.fill")
+                                        .font(.system(size: 8.5))
+                                    Text(env.name)
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                                .foregroundStyle(CeptraTheme.accentWarm)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(CeptraTheme.accentWarm.opacity(0.14), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Pinned environment for \"\(collection.name)\"")
+                        }
 
                         Text(collection.sourceFormat.displayName)
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
@@ -843,20 +1314,84 @@ struct APIStudioView: View {
                         .help("Send Request (⌘↩)")
                     }
 
-                    if request.url.contains("{{") || !request.queryParams.filter(\.isEnabled).isEmpty {
-                        HStack(spacing: 6) {
-                            Text("Resolved:")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(CeptraTheme.textMuted)
-                            Text(resolvedURL)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(CeptraTheme.textSecondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            if !missingVars.isEmpty {
-                                Text("Unresolved: \(missingVars.joined(separator: ", "))")
-                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(CeptraTheme.warning)
+                    if request.url.contains("{{") || !request.queryParams.filter(\.isEnabled).isEmpty || !referencedVars.isEmpty {
+                        VStack(alignment: .leading, spacing: 5) {
+                            if request.url.contains("{{") || !request.queryParams.filter(\.isEnabled).isEmpty {
+                                HStack(spacing: 6) {
+                                    Text("Resolved:")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(CeptraTheme.textMuted)
+                                    Text(resolvedURL)
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(CeptraTheme.textSecondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .textSelection(.enabled)
+                                    Spacer(minLength: 4)
+                                    Button {
+                                        appState.copyTextToPasteboard(resolvedURL, label: "resolved URL")
+                                    } label: {
+                                        Image(systemName: "doc.on.doc")
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(CeptraTheme.textMuted)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Copy Resolved URL")
+                                }
+                            }
+
+                            if !referencedVars.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 5) {
+                                        ForEach(referencedVars) { v in
+                                            let isMissing = v.source == .unresolved
+                                            let previewText: String = {
+                                                if isMissing { return "unresolved" }
+                                                if v.isSecret { return "••••••" }
+                                                return v.resolvedValue.count > 26
+                                                    ? String(v.resolvedValue.prefix(26)) + "…"
+                                                    : v.resolvedValue
+                                            }()
+                                            Button {
+                                                variablesPopoverInitialSearch = v.key
+                                                showingVariablesPopover = true
+                                            } label: {
+                                                HStack(spacing: 4) {
+                                                    if isMissing {
+                                                        Image(systemName: "exclamationmark.triangle.fill")
+                                                            .font(.system(size: 8.5))
+                                                    } else if v.isSecret {
+                                                        Image(systemName: "lock.fill")
+                                                            .font(.system(size: 8))
+                                                    }
+                                                    Text("{{\(v.key)}}")
+                                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                                    Text("=")
+                                                        .font(.system(size: 9.5))
+                                                        .opacity(0.6)
+                                                    Text(previewText)
+                                                        .font(.system(size: 10, design: .monospaced))
+                                                        .lineLimit(1)
+                                                }
+                                                .foregroundStyle(isMissing ? CeptraTheme.warning : CeptraTheme.cyan)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2.5)
+                                                .background(
+                                                    (isMissing ? CeptraTheme.warning : CeptraTheme.cyan).opacity(0.11),
+                                                    in: Capsule()
+                                                )
+                                                .overlay(
+                                                    Capsule().strokeBorder(
+                                                        (isMissing ? CeptraTheme.warning : CeptraTheme.cyan).opacity(0.30),
+                                                        lineWidth: 0.75
+                                                    )
+                                                )
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("Click to inspect or inline-edit {{\(v.key)}} (\(v.source.displayBadge))")
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -901,7 +1436,7 @@ struct APIStudioView: View {
                 }
 
                 // Request Editor Body
-                requestEditorContent(for: request)
+                requestEditorContent(for: request, in: collection)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 // Resizable Divider between Request & Response
@@ -947,7 +1482,7 @@ struct APIStudioView: View {
     }
 
     @ViewBuilder
-    private func requestEditorContent(for request: APIRequestItem) -> some View {
+    private func requestEditorContent(for request: APIRequestItem, in collection: APICollection) -> some View {
         switch activeRequestTab {
         case .params:
             keyValueEditor(
@@ -982,7 +1517,17 @@ struct APIStudioView: View {
             }
 
         case .auth:
-            authEditor(for: request)
+            let inherited = collection.inheritedAuthContext(forRequestID: request.id)
+            APIAuthConfigEditorView(
+                auth: request.auth,
+                allowInherit: true,
+                inheritedAuth: inherited?.auth,
+                inheritedSourceName: inherited?.sourceName
+            ) { updatedAuth in
+                var r = request
+                r.auth = updatedAuth
+                appState.updateAPIRequest(r)
+            }
 
         case .body:
             bodyEditor(for: request)
@@ -994,7 +1539,7 @@ struct APIStudioView: View {
             extractorsEditor(for: request)
 
         case .scripts:
-            scriptsEditor(for: request)
+            scriptsEditor(for: request, in: collection)
         }
     }
 
@@ -1099,95 +1644,11 @@ struct APIStudioView: View {
         }
     }
 
-    private func authEditor(for request: APIRequestItem) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    Text("Auth Type")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(CeptraTheme.textSecondary)
-                        .frame(width: 90, alignment: .leading)
-                    Picker("", selection: Binding(
-                        get: { request.auth.kind },
-                        set: { var r = request; r.auth.kind = $0; appState.updateAPIRequest(r) }
-                    )) {
-                        ForEach(APIAuthConfig.Kind.allCases) { kind in
-                            Text(kind.displayName).tag(kind)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 180)
-                }
-
-                switch request.auth.kind {
-                case .inherit:
-                    Text("Inherits authentication from its parent folder or collection.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(CeptraTheme.textMuted)
-                case .none:
-                    Text("This request will be sent without authentication headers.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(CeptraTheme.textMuted)
-                case .bearer:
-                    labeledField("Token", placeholder: "{{authToken}} or Bearer token", text: Binding(
-                        get: { request.auth.bearerToken },
-                        set: { var r = request; r.auth.bearerToken = $0; appState.updateAPIRequest(r) }
-                    ))
-                case .basic:
-                    labeledField("Username", placeholder: "{{username}}", text: Binding(
-                        get: { request.auth.basicUsername },
-                        set: { var r = request; r.auth.basicUsername = $0; appState.updateAPIRequest(r) }
-                    ))
-                    labeledField("Password", placeholder: "{{password}}", text: Binding(
-                        get: { request.auth.basicPassword },
-                        set: { var r = request; r.auth.basicPassword = $0; appState.updateAPIRequest(r) }
-                    ))
-                case .apiKey:
-                    labeledField("Key Name", placeholder: "X-API-Key", text: Binding(
-                        get: { request.auth.apiKeyName },
-                        set: { var r = request; r.auth.apiKeyName = $0; appState.updateAPIRequest(r) }
-                    ))
-                    labeledField("Value", placeholder: "{{apiKey}}", text: Binding(
-                        get: { request.auth.apiKeyValue },
-                        set: { var r = request; r.auth.apiKeyValue = $0; appState.updateAPIRequest(r) }
-                    ))
-                    HStack(spacing: 10) {
-                        Text("Add to")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(CeptraTheme.textSecondary)
-                            .frame(width: 90, alignment: .leading)
-                        Picker("", selection: Binding(
-                            get: { request.auth.apiKeyIn },
-                            set: { var r = request; r.auth.apiKeyIn = $0; appState.updateAPIRequest(r) }
-                        )) {
-                            ForEach(APIKeyLocation.allCases) { loc in
-                                Text(loc.displayName).tag(loc)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(width: 220)
-                    }
-                }
-            }
-            .padding(14)
-        }
-    }
-
-    private func labeledField(_ label: String, placeholder: String, text: Binding<String>) -> some View {
-        HStack(spacing: 10) {
-            Text(label)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(CeptraTheme.textSecondary)
-                .frame(width: 90, alignment: .leading)
-            TextField(placeholder, text: text)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 12, design: .monospaced))
-        }
-    }
-
     private func bodyEditor(for request: APIRequestItem) -> some View {
-        VStack(spacing: 0) {
+        let rawLang = APICodeLanguage.from(contentType: request.body.rawContentType, content: request.body.rawText)
+        let jsonValidationError = request.body.mode == .json ? APICodeFormatter.validateJSON(request.body.rawText) : nil
+
+        return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Picker("", selection: Binding(
                     get: { request.body.mode },
@@ -1201,14 +1662,46 @@ struct APIStudioView: View {
                 .frame(width: 170)
 
                 if request.body.mode == .json {
-                    Button("Format JSON") {
+                    Button {
                         var r = request
-                        r.body.rawText = APIRequestRunner.prettyPrintIfJSON(r.body.rawText)
+                        r.body.rawText = APICodeFormatter.beautify(r.body.rawText, language: .json)
+                        appState.updateAPIRequest(r)
+                    } label: {
+                        Label("Beautify", systemImage: "wand.and.stars")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("Minify") {
+                        var r = request
+                        r.body.rawText = APICodeFormatter.minifyJSON(r.body.rawText)
                         appState.updateAPIRequest(r)
                     }
                     .font(.system(size: 11, weight: .medium))
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+
+                    if !request.body.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if let err = jsonValidationError {
+                            HStack(spacing: 4) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 9.5))
+                                Text("Invalid JSON")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundStyle(CeptraTheme.warning)
+                            .help(err)
+                        } else {
+                            HStack(spacing: 4) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 9.5))
+                                Text("Valid JSON")
+                                    .font(.system(size: 10.5, weight: .medium))
+                            }
+                            .foregroundStyle(CeptraTheme.success)
+                        }
+                    }
                 } else if request.body.mode == .raw {
                     TextField("Content-Type", text: Binding(
                         get: { request.body.rawContentType },
@@ -1217,6 +1710,18 @@ struct APIStudioView: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11.5, design: .monospaced))
                     .frame(width: 180)
+
+                    Button {
+                        var r = request
+                        r.body.rawText = APICodeFormatter.beautify(r.body.rawText, language: rawLang)
+                        appState.updateAPIRequest(r)
+                    } label: {
+                        Label("Beautify \(rawLang.displayName)", systemImage: "wand.and.stars")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(request.body.rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 Spacer()
             }
@@ -1230,16 +1735,28 @@ struct APIStudioView: View {
                     .foregroundStyle(CeptraTheme.textMuted)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            case .json, .raw:
-                TextEditor(text: Binding(
-                    get: { request.body.rawText },
-                    set: { var r = request; r.body.rawText = $0; appState.updateAPIRequest(r) }
-                ))
-                .font(.system(size: 12, design: .monospaced))
-                .scrollContentBackground(.hidden)
-                .padding(8)
-                .background(CeptraTheme.panelBG)
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(CeptraTheme.border, lineWidth: 1))
+            case .json:
+                APISyntaxCodeEditor(
+                    text: Binding(
+                        get: { request.body.rawText },
+                        set: { var r = request; r.body.rawText = $0; appState.updateAPIRequest(r) }
+                    ),
+                    language: .json,
+                    placeholder: "{\n  \"key\": \"{{variable}}\"\n}",
+                    fontSize: 12
+                )
+                .padding([.horizontal, .bottom], 12)
+
+            case .raw:
+                APISyntaxCodeEditor(
+                    text: Binding(
+                        get: { request.body.rawText },
+                        set: { var r = request; r.body.rawText = $0; appState.updateAPIRequest(r) }
+                    ),
+                    language: rawLang,
+                    placeholder: "Enter raw payload…",
+                    fontSize: 12
+                )
                 .padding([.horizontal, .bottom], 12)
 
             case .formURLEncoded:
@@ -1266,32 +1783,58 @@ struct APIStudioView: View {
             case .graphql:
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("QUERY")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(CeptraTheme.textMuted)
-                        TextEditor(text: Binding(
-                            get: { request.body.graphqlQuery },
-                            set: { var r = request; r.body.graphqlQuery = $0; appState.updateAPIRequest(r) }
-                        ))
-                        .font(.system(size: 12, design: .monospaced))
-                        .scrollContentBackground(.hidden)
-                        .padding(6)
-                        .background(CeptraTheme.panelBG, in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(CeptraTheme.border, lineWidth: 1))
+                        HStack {
+                            Text("QUERY")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(CeptraTheme.textMuted)
+                            Spacer()
+                            Button {
+                                var r = request
+                                r.body.graphqlQuery = APICodeFormatter.beautify(r.body.graphqlQuery, language: .graphql)
+                                appState.updateAPIRequest(r)
+                            } label: {
+                                Label("Beautify", systemImage: "wand.and.stars")
+                                    .font(.system(size: 10.5, weight: .medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        APISyntaxCodeEditor(
+                            text: Binding(
+                                get: { request.body.graphqlQuery },
+                                set: { var r = request; r.body.graphqlQuery = $0; appState.updateAPIRequest(r) }
+                            ),
+                            language: .graphql,
+                            placeholder: "query Example($id: ID!) {\n  item(id: $id) {\n    id\n    name\n  }\n}",
+                            fontSize: 12
+                        )
                     }
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("VARIABLES (JSON)")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(CeptraTheme.textMuted)
-                        TextEditor(text: Binding(
-                            get: { request.body.graphqlVariables },
-                            set: { var r = request; r.body.graphqlVariables = $0; appState.updateAPIRequest(r) }
-                        ))
-                        .font(.system(size: 12, design: .monospaced))
-                        .scrollContentBackground(.hidden)
-                        .padding(6)
-                        .background(CeptraTheme.panelBG, in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(CeptraTheme.border, lineWidth: 1))
+                        HStack {
+                            Text("VARIABLES (JSON)")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(CeptraTheme.textMuted)
+                            Spacer()
+                            Button {
+                                var r = request
+                                r.body.graphqlVariables = APICodeFormatter.beautify(r.body.graphqlVariables, language: .json)
+                                appState.updateAPIRequest(r)
+                            } label: {
+                                Label("Beautify", systemImage: "wand.and.stars")
+                                    .font(.system(size: 10.5, weight: .medium))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        APISyntaxCodeEditor(
+                            text: Binding(
+                                get: { request.body.graphqlVariables },
+                                set: { var r = request; r.body.graphqlVariables = $0; appState.updateAPIRequest(r) }
+                            ),
+                            language: .json,
+                            placeholder: "{\n  \"id\": \"{{itemId}}\"\n}",
+                            fontSize: 12
+                        )
                     }
                 }
                 .padding([.horizontal, .bottom], 12)
@@ -1481,55 +2024,32 @@ struct APIStudioView: View {
         }
     }
 
-    private func scriptsEditor(for request: APIRequestItem) -> some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("PRE-REQUEST SCRIPT (PRESERVED ON EXPORT)")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(CeptraTheme.textMuted)
-                TextEditor(text: Binding(
-                    get: { request.preRequestScript },
-                    set: { var r = request; r.preRequestScript = $0; appState.updateAPIRequest(r) }
-                ))
-                .font(.system(size: 11.5, design: .monospaced))
-                .scrollContentBackground(.hidden)
-                .padding(6)
-                .background(CeptraTheme.panelBG, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(CeptraTheme.border, lineWidth: 1))
-            }
+    private func scriptsEditor(for request: APIRequestItem, in collection: APICollection) -> some View {
+        let ancestor = collection.ancestorScripts(forRequestID: request.id)
+        let inheritedCount = ancestor.preScripts.count + ancestor.postScripts.count
+        let notice: String? = inheritedCount > 0
+            ? "Inheriting \(inheritedCount) parent script(s) from Collection / Folder (applied automatically on send & collection runs)."
+            : nil
 
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("POST-RESPONSE / TEST SCRIPT")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(CeptraTheme.textMuted)
-                    Spacer()
-                    if !request.postResponseScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Button("Extract Rules") {
-                            let (rules, exts) = APIFormatCodec.parsePostmanTestScriptHints(request.postResponseScript)
-                            var r = request
-                            r.assertions.append(contentsOf: rules)
-                            r.extractors.append(contentsOf: exts)
-                            appState.updateAPIRequest(r)
-                            appState.showBanner("Extracted \(rules.count) assertion(s) & \(exts.count) variable extractor(s)")
-                        }
-                        .font(.system(size: 10.5, weight: .medium))
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                    }
-                }
-                TextEditor(text: Binding(
-                    get: { request.postResponseScript },
-                    set: { var r = request; r.postResponseScript = $0; appState.updateAPIRequest(r) }
-                ))
-                .font(.system(size: 11.5, design: .monospaced))
-                .scrollContentBackground(.hidden)
-                .padding(6)
-                .background(CeptraTheme.panelBG, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(CeptraTheme.border, lineWidth: 1))
+        return APIScriptsPairEditorView(
+            preRequestScript: Binding(
+                get: { request.preRequestScript },
+                set: { var r = request; r.preRequestScript = $0; appState.updateAPIRequest(r) }
+            ),
+            postResponseScript: Binding(
+                get: { request.postResponseScript },
+                set: { var r = request; r.postResponseScript = $0; appState.updateAPIRequest(r) }
+            ),
+            inheritedNotice: notice,
+            onExtractRules: {
+                let (rules, exts) = APIFormatCodec.parsePostmanTestScriptHints(request.postResponseScript)
+                var r = request
+                r.assertions.append(contentsOf: rules)
+                r.extractors.append(contentsOf: exts)
+                appState.updateAPIRequest(r)
+                appState.showBanner("Extracted \(rules.count) assertion(s) & \(exts.count) variable extractor(s)")
             }
-        }
-        .padding(12)
+        )
     }
 
     // MARK: - Response & Collection Runner Bottom Pane
@@ -1652,6 +2172,12 @@ struct APIStudioView: View {
                 variables: mergedVars,
                 language: selectedSnippetLang
             )
+            let codeLang = APICodeLanguage.from(snippetLanguage: selectedSnippetLang)
+            let contextKey = "\(request.id.uuidString)::\(selectedSnippetLang.rawValue)::\(generated.hashValue)"
+            let displayedText = (snippetDraftContextKey == contextKey && snippetHasManualEdits)
+                ? snippetDraftText
+                : generated
+
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Picker("", selection: $selectedSnippetLang) {
@@ -1662,9 +2188,42 @@ struct APIStudioView: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .frame(maxWidth: 420)
+
+                    Text(codeLang.displayName)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(CeptraTheme.cyan)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(CeptraTheme.cyan.opacity(0.12), in: Capsule())
+
+                    if snippetHasManualEdits && snippetDraftContextKey == contextKey {
+                        Button("Reset") {
+                            snippetDraftText = generated
+                            snippetHasManualEdits = false
+                        }
+                        .font(.system(size: 10.5, weight: .medium))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Revert edits back to auto-generated snippet")
+                    }
+
                     Spacer()
+
+                    Button {
+                        let formatted = APICodeFormatter.beautify(displayedText, language: codeLang)
+                        snippetDraftContextKey = contextKey
+                        snippetDraftText = formatted
+                        snippetHasManualEdits = (formatted != generated)
+                    } label: {
+                        Label("Beautify", systemImage: "wand.and.stars")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Format & beautify the \(codeLang.displayName) snippet")
+
                     Button("Copy Snippet") {
-                        appState.copyTextToPasteboard(generated, label: "\(selectedSnippetLang.rawValue) snippet")
+                        appState.copyTextToPasteboard(displayedText, label: "\(selectedSnippetLang.rawValue) snippet")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -1679,15 +2238,21 @@ struct APIStudioView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
 
-                ScrollView {
-                    Text(generated)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundStyle(CeptraTheme.textPrimary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                }
-                .background(CeptraTheme.panelBG)
+                APISyntaxCodeEditor(
+                    text: Binding(
+                        get: { displayedText },
+                        set: { newVal in
+                            snippetDraftContextKey = contextKey
+                            snippetDraftText = newVal
+                            snippetHasManualEdits = (newVal != generated)
+                        }
+                    ),
+                    language: codeLang,
+                    isEditable: true,
+                    fontSize: 12,
+                    highlightTemplates: true
+                )
+                .padding([.horizontal, .bottom], 10)
             }
 
         case .history:
@@ -1754,6 +2319,17 @@ struct APIStudioView: View {
                             .padding(12)
                             .background(CeptraTheme.failure.opacity(0.1))
                         } else {
+                            let respContentType = res.responseHeaders.first(where: { $0.key.caseInsensitiveCompare("Content-Type") == .orderedSame })?.value ?? ""
+                            let respLang = APICodeLanguage.from(contentType: respContentType, content: res.responseBody)
+                            let formattedRespBody: String = {
+                                guard prettyPrintResponse else { return res.responseBody }
+                                if respLang == .json { return res.prettyResponseBody }
+                                if respLang == .xml || respLang == .html {
+                                    return APICodeFormatter.beautify(res.responseBody, language: respLang)
+                                }
+                                return res.prettyResponseBody
+                            }()
+
                             HStack(spacing: 8) {
                                 Picker("", selection: $prettyPrintResponse) {
                                     Text("Pretty").tag(true)
@@ -1763,6 +2339,13 @@ struct APIStudioView: View {
                                 .labelsHidden()
                                 .frame(width: 130)
 
+                                Text(respLang.displayName)
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(CeptraTheme.cyan)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(CeptraTheme.cyan.opacity(0.12), in: Capsule())
+
                                 if let t = res.timings {
                                     timingSummaryRow(t)
                                 }
@@ -1770,7 +2353,7 @@ struct APIStudioView: View {
                                 Spacer()
 
                                 Button("Copy Body") {
-                                    appState.copyTextToPasteboard(prettyPrintResponse ? res.prettyResponseBody : res.responseBody, label: "response body")
+                                    appState.copyTextToPasteboard(formattedRespBody, label: "response body")
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
@@ -1798,15 +2381,14 @@ struct APIStudioView: View {
                                 .padding(.bottom, 6)
                             }
 
-                            ScrollView {
-                                Text(prettyPrintResponse ? res.prettyResponseBody : res.responseBody)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .foregroundStyle(CeptraTheme.textPrimary)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(12)
-                            }
-                            .background(CeptraTheme.panelBG)
+                            APISyntaxCodeEditor(
+                                text: .constant(formattedRespBody),
+                                language: respLang,
+                                isEditable: false,
+                                fontSize: 12,
+                                highlightTemplates: false
+                            )
+                            .padding([.horizontal, .bottom], 10)
                         }
                     }
 
@@ -2429,6 +3011,14 @@ struct APIImportCurlSheet: View {
                 Label("Import cURL Command(s)", systemImage: "terminal")
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
+                Button {
+                    curlText = APICodeFormatter.beautify(curlText, language: .curl)
+                } label: {
+                    Label("Beautify", systemImage: "wand.and.stars")
+                }
+                .controlSize(.small)
+                .disabled(curlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
                 Button("Paste from Clipboard") {
                     if let s = NSPasteboard.general.string(forType: .string) {
                         curlText = s
@@ -2437,13 +3027,13 @@ struct APIImportCurlSheet: View {
                 .controlSize(.small)
             }
 
-            TextEditor(text: $curlText)
-                .font(.system(size: 12, design: .monospaced))
-                .scrollContentBackground(.hidden)
-                .padding(8)
-                .frame(minHeight: 150)
-                .background(CeptraTheme.panelBG, in: RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(CeptraTheme.border, lineWidth: 1))
+            APISyntaxCodeEditor(
+                text: $curlText,
+                language: .curl,
+                placeholder: "curl -X POST 'https://api.example.com/items' -H 'Content-Type: application/json' -d '{\"name\":\"demo\"}'",
+                fontSize: 12
+            )
+            .frame(minHeight: 150)
 
             HStack {
                 Text("Target Collection:")

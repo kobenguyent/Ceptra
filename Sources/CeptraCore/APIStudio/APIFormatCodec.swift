@@ -129,6 +129,7 @@ public enum APIFormatCodec {
         let desc = extractPostmanDescription(info["description"])
         let auth = parsePostmanAuth(dict["auth"] as? [String: Any], defaultKind: .none)
         let variables = parsePostmanVariables(dict["variable"] as? [[String: Any]] ?? [])
+        let (colPreScript, colPostScript) = parsePostmanEvents(dict["event"] as? [[String: Any]] ?? [])
 
         var folders: [APIFolder] = []
         var requests: [APIRequestItem] = []
@@ -147,16 +148,40 @@ public enum APIFormatCodec {
             sourceFormat: .postmanV21,
             auth: auth,
             variables: variables,
+            preRequestScript: colPreScript,
+            postResponseScript: colPostScript,
             folders: folders,
             requests: requests
         )
         return APIImportOutcome(detectedFormat: .postmanV21, collections: [collection])
     }
 
+    private static func parsePostmanEvents(_ events: [[String: Any]]) -> (preRequest: String, postResponse: String) {
+        var preScript = ""
+        var testScript = ""
+        for ev in events {
+            let listen = (ev["listen"] as? String)?.lowercased() ?? ""
+            if let script = ev["script"] as? [String: Any] {
+                let joined: String
+                if let execArr = script["exec"] as? [String] {
+                    joined = execArr.joined(separator: "\n")
+                } else if let execStr = script["exec"] as? String {
+                    joined = execStr
+                } else {
+                    continue
+                }
+                if listen == "prerequest" { preScript = joined }
+                if listen == "test" { testScript = joined }
+            }
+        }
+        return (preScript, testScript)
+    }
+
     private static func parsePostmanFolder(_ dict: [String: Any]) -> APIFolder {
         let name = nonEmpty(dict["name"] as? String) ?? "Folder"
         let desc = extractPostmanDescription(dict["description"])
         let auth = parsePostmanAuth(dict["auth"] as? [String: Any], defaultKind: .inherit)
+        let (preScript, testScript) = parsePostmanEvents(dict["event"] as? [[String: Any]] ?? [])
         var subFolders: [APIFolder] = []
         var subRequests: [APIRequestItem] = []
         for child in (dict["item"] as? [[String: Any]] ?? []) {
@@ -166,7 +191,15 @@ public enum APIFormatCodec {
                 subRequests.append(parsePostmanRequestItem(child))
             }
         }
-        return APIFolder(name: name, description: desc, auth: auth, folders: subFolders, requests: subRequests)
+        return APIFolder(
+            name: name,
+            description: desc,
+            auth: auth,
+            preRequestScript: preScript,
+            postResponseScript: testScript,
+            folders: subFolders,
+            requests: subRequests
+        )
     }
 
     private static func parsePostmanRequestItem(_ item: [String: Any]) -> APIRequestItem {
@@ -1278,12 +1311,31 @@ public enum APIFormatCodec {
             return out
         }
 
+        func serializeEvents(pre: String, post: String) -> [[String: Any]] {
+            var events: [[String: Any]] = []
+            if !pre.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                events.append([
+                    "listen": "prerequest",
+                    "script": ["type": "text/javascript", "exec": pre.components(separatedBy: .newlines)]
+                ])
+            }
+            if !post.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                events.append([
+                    "listen": "test",
+                    "script": ["type": "text/javascript", "exec": post.components(separatedBy: .newlines)]
+                ])
+            }
+            return events
+        }
+
         func serializeFolder(_ folder: APIFolder) -> [String: Any] {
             var children: [[String: Any]] = folder.folders.map(serializeFolder)
             children.append(contentsOf: folder.requests.map(serializeRequestItem))
             var out: [String: Any] = ["name": folder.name, "item": children]
             if !folder.description.isEmpty { out["description"] = folder.description }
             if let authObj = serializeAuth(folder.auth) { out["auth"] = authObj }
+            let folderEvents = serializeEvents(pre: folder.preRequestScript, post: folder.postResponseScript)
+            if !folderEvents.isEmpty { out["event"] = folderEvents }
             return out
         }
 
@@ -1301,6 +1353,10 @@ public enum APIFormatCodec {
         ]
         if let authObj = serializeAuth(collection.auth) {
             root["auth"] = authObj
+        }
+        let colEvents = serializeEvents(pre: collection.preRequestScript, post: collection.postResponseScript)
+        if !colEvents.isEmpty {
+            root["event"] = colEvents
         }
         if !collection.variables.isEmpty {
             root["variable"] = collection.variables.map { v -> [String: Any] in

@@ -247,7 +247,9 @@ final class AppState: ObservableObject {
     @Published var apiEnvironments: [APIEnvironment] = []
     @Published var apiActiveEnvironmentID: UUID? = nil
     @Published var apiSelectedCollectionID: UUID? = nil
+    @Published var apiSelectedFolderID: UUID? = nil
     @Published var apiSelectedRequestID: UUID? = nil
+    @Published var apiSelectionTarget: APIStudioSelectionTarget? = nil
     @Published var apiLastResult: APIExecutionResult? = nil
     @Published var apiCollectionRunSummary: APICollectionRunSummary? = nil
     @Published var apiCollectionRunProgress: (completed: Int, total: Int)? = nil

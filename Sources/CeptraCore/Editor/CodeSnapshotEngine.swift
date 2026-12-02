@@ -571,10 +571,28 @@ public enum CodeSnapshotEngine {
             collect(#"^\s*#.*$"#, kind: .comment, options: [.anchorsMatchLines])
 
         case "json":
-            collect(#""[^"]+"\s*(?=:)"#, kind: .property)
-            collect(#":\s*"(?:\\.|[^"\\])*""#, kind: .string)
+            collect(#""(?:\\.|[^"\\])*""#, kind: .string)
+            collect(#""(?:\\.|[^"\\])*"(?=\s*:)"#, kind: .property)
             collect(#"\b(?:true|false|null)\b"#, kind: .keyword)
             collect(#"\b-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b"#, kind: .number)
+
+        case "graphql":
+            collect(#"\b(?:query|mutation|subscription|fragment|on|type|input|enum|scalar|interface|union|extend|schema|directive|implements|repeatable|true|false|null)\b"#, kind: .keyword, isBold: true)
+            collect(#"\b(?:ID|String|Int|Float|Boolean)\b"#, kind: .typeName)
+            collect(#"\$[A-Za-z_][A-Za-z0-9_]*"#, kind: .actor)
+            collect(#"@[A-Za-z_][A-Za-z0-9_]*"#, kind: .tag, isBold: true)
+            collect(#"\b[A-Za-z_][A-Za-z0-9_]*(?=\s*:)"#, kind: .property)
+            collect(#"\b-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b"#, kind: .number)
+            collect(#""""[\s\S]*?"""|"(?:\\.|[^"\\\n])*""#, kind: .string)
+            collect(#"#[^\n]*"#, kind: .comment)
+
+        case "curl":
+            collect(#"(?:^|\s)curl\b"#, kind: .dsl, isBold: true)
+            collect(#"(?:^|\s)(?:--?[A-Za-z0-9-]+)"#, kind: .keyword)
+            collect(#"\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b"#, kind: .typeName, isBold: true)
+            collect(#"https?://[^\s'"]+"#, kind: .actor)
+            collect(#"'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*""#, kind: .string)
+            collect(#"#[^\n]*"#, kind: .comment)
 
         case "yaml":
             collect(#"^\s*[A-Za-z0-9_.-]+\s*(?=:)"#, kind: .property, options: [.anchorsMatchLines])

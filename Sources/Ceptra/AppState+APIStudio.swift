@@ -4,6 +4,17 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum APIStudioSelectionTarget: Equatable, Hashable {
+    case collection(UUID)
+    case folder(collectionID: UUID, folderID: UUID)
+    case request(collectionID: UUID, requestID: UUID)
+}
+
+enum APIVariableEditTarget: Equatable, Hashable {
+    case environment(UUID)
+    case collection(UUID)
+}
+
 enum APIExportCollectionFormat: String, CaseIterable, Identifiable {
     case postmanV21 = "Postman Collection v2.1 (JSON)"
     case insomniaV4 = "Insomnia v4 Export (JSON)"
@@ -75,7 +86,16 @@ extension AppState {
         apiActiveEnvironmentID = loaded.activeEnvironmentID
             ?? loaded.environments.first?.id
         apiSelectedCollectionID = loaded.collections.first?.id
-        apiSelectedRequestID = loaded.collections.first?.flattenedRequests().first?.request.id
+        apiSelectedFolderID = nil
+        let firstReqID = loaded.collections.first?.flattenedRequests().first?.request.id
+        apiSelectedRequestID = firstReqID
+        if let cid = apiSelectedCollectionID, let rid = firstReqID {
+            apiSelectionTarget = .request(collectionID: cid, requestID: rid)
+        } else if let cid = apiSelectedCollectionID {
+            apiSelectionTarget = .collection(cid)
+        } else {
+            apiSelectionTarget = nil
+        }
         apiLastResult = nil
         apiCollectionRunSummary = nil
         apiExecutionHistory = []
@@ -98,11 +118,25 @@ extension AppState {
         apiStudioStore.save(payload, workspaceRoot: workspace?.rootURL)
     }
 
-    // MARK: - Active Selection Helpers
+    // MARK: - Active Selection & Effective Environment Helpers
 
     var activeAPIEnvironment: APIEnvironment? {
         guard let id = apiActiveEnvironmentID else { return nil }
         return apiEnvironments.first(where: { $0.id == id })
+    }
+
+    /// Resolves the effective environment for `collection`: if `collection` has a pinned environment
+    /// that still exists, it takes precedence over the global active environment.
+    func effectiveAPIEnvironment(for collection: APICollection?) -> (environment: APIEnvironment?, isPinned: Bool) {
+        if let pinnedID = collection?.pinnedEnvironmentID,
+           let pinned = apiEnvironments.first(where: { $0.id == pinnedID }) {
+            return (pinned, true)
+        }
+        return (activeAPIEnvironment, false)
+    }
+
+    var activeAPIEffectiveEnvironment: (environment: APIEnvironment?, isPinned: Bool) {
+        effectiveAPIEnvironment(for: selectedAPICollection)
     }
 
     var selectedAPICollection: APICollection? {
@@ -126,18 +160,144 @@ extension AppState {
         return nil
     }
 
+    var selectedAPIFolderContext: (
+        collection: APICollection,
+        folder: APIFolder,
+        breadcrumb: [String],
+        inheritedAuth: APIAuthConfig,
+        inheritedAuthSource: String
+    )? {
+        guard case .folder(let cid, let fid) = apiSelectionTarget,
+              let col = apiCollections.first(where: { $0.id == cid }),
+              let folder = col.folder(withID: fid) else {
+            return nil
+        }
+        let inherited = col.inheritedAuthContext(forFolderID: fid) ?? (.none, "Collection \"\(col.name)\"")
+        return (col, folder, col.ancestorPath(forFolderID: fid), inherited.auth, inherited.sourceName)
+    }
+
     var activeAPIMergedVariables: [String: String] {
-        APIVariableResolver.mergedVariables(
-            collection: selectedAPICollection,
-            environment: activeAPIEnvironment
+        let col = selectedAPICollection
+        let effEnv = effectiveAPIEnvironment(for: col).environment
+        return APIVariableResolver.mergedVariables(
+            collection: col,
+            environment: effEnv
         )
+    }
+
+    func selectAPICollection(id: UUID) {
+        apiSelectedCollectionID = id
+        apiSelectedFolderID = nil
+        apiSelectedRequestID = nil
+        apiSelectionTarget = .collection(id)
+    }
+
+    func selectAPIFolder(id: UUID, inCollection collectionID: UUID) {
+        apiSelectedCollectionID = collectionID
+        apiSelectedFolderID = id
+        apiSelectedRequestID = nil
+        apiSelectionTarget = .folder(collectionID: collectionID, folderID: id)
     }
 
     func selectAPIRequest(id: UUID, inCollection collectionID: UUID) {
         apiSelectedCollectionID = collectionID
+        apiSelectedFolderID = nil
         apiSelectedRequestID = id
+        apiSelectionTarget = .request(collectionID: collectionID, requestID: id)
         if let prev = apiExecutionHistory.first(where: { $0.requestID == id }) {
             apiLastResult = prev
+        }
+    }
+
+    func pinEnvironment(_ environmentID: UUID?, forCollection collectionID: UUID) {
+        guard let idx = apiCollections.firstIndex(where: { $0.id == collectionID }) else { return }
+        apiCollections[idx].pinnedEnvironmentID = environmentID
+        apiCollections[idx].updatedAt = Date()
+        saveAPIStudio()
+        let colName = apiCollections[idx].name
+        if let environmentID, let env = apiEnvironments.first(where: { $0.id == environmentID }) {
+            showBanner("Pinned \"\(env.name)\" to \"\(colName)\"")
+        } else {
+            showBanner("Unpinned environment from \"\(colName)\" (using global active environment)")
+        }
+    }
+
+    func upsertAPIVariable(key: String, value: String, isSecret: Bool? = nil, target: APIVariableEditTarget) {
+        let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else { return }
+        switch target {
+        case .environment(let envID):
+            guard let idx = apiEnvironments.firstIndex(where: { $0.id == envID }) else { return }
+            if let vIdx = apiEnvironments[idx].variables.firstIndex(where: { $0.key == trimmedKey }) {
+                apiEnvironments[idx].variables[vIdx].currentValue = value
+                if apiEnvironments[idx].variables[vIdx].initialValue.isEmpty && !apiEnvironments[idx].variables[vIdx].isSecret {
+                    apiEnvironments[idx].variables[vIdx].initialValue = value
+                }
+                apiEnvironments[idx].variables[vIdx].isEnabled = true
+                if let isSecret { apiEnvironments[idx].variables[vIdx].isSecret = isSecret }
+            } else {
+                let secret = isSecret ?? false
+                apiEnvironments[idx].variables.append(
+                    APIEnvironmentVariable(
+                        key: trimmedKey,
+                        initialValue: secret ? "" : value,
+                        currentValue: value,
+                        isEnabled: true,
+                        isSecret: secret
+                    )
+                )
+            }
+            apiEnvironments[idx].updatedAt = Date()
+            saveAPIStudio()
+
+        case .collection(let colID):
+            guard let idx = apiCollections.firstIndex(where: { $0.id == colID }) else { return }
+            if let vIdx = apiCollections[idx].variables.firstIndex(where: { $0.key == trimmedKey }) {
+                apiCollections[idx].variables[vIdx].value = value
+                apiCollections[idx].variables[vIdx].isEnabled = true
+                if let isSecret { apiCollections[idx].variables[vIdx].isSecret = isSecret }
+            } else {
+                apiCollections[idx].variables.append(
+                    APIKeyValueItem(key: trimmedKey, value: value, isEnabled: true, isSecret: isSecret ?? false)
+                )
+            }
+            apiCollections[idx].updatedAt = Date()
+            saveAPIStudio()
+        }
+    }
+
+    func toggleAPIVariableSecret(key: String, target: APIVariableEditTarget) {
+        let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else { return }
+        switch target {
+        case .environment(let envID):
+            guard let idx = apiEnvironments.firstIndex(where: { $0.id == envID }),
+                  let vIdx = apiEnvironments[idx].variables.firstIndex(where: { $0.key == trimmedKey }) else { return }
+            apiEnvironments[idx].variables[vIdx].isSecret.toggle()
+            apiEnvironments[idx].updatedAt = Date()
+            saveAPIStudio()
+        case .collection(let colID):
+            guard let idx = apiCollections.firstIndex(where: { $0.id == colID }),
+                  let vIdx = apiCollections[idx].variables.firstIndex(where: { $0.key == trimmedKey }) else { return }
+            apiCollections[idx].variables[vIdx].isSecret.toggle()
+            apiCollections[idx].updatedAt = Date()
+            saveAPIStudio()
+        }
+    }
+
+    func deleteAPIVariable(key: String, target: APIVariableEditTarget) {
+        let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch target {
+        case .environment(let envID):
+            guard let idx = apiEnvironments.firstIndex(where: { $0.id == envID }) else { return }
+            apiEnvironments[idx].variables.removeAll { $0.key == trimmedKey }
+            apiEnvironments[idx].updatedAt = Date()
+            saveAPIStudio()
+        case .collection(let colID):
+            guard let idx = apiCollections.firstIndex(where: { $0.id == colID }) else { return }
+            apiCollections[idx].variables.removeAll { $0.key == trimmedKey }
+            apiCollections[idx].updatedAt = Date()
+            saveAPIStudio()
         }
     }
 
@@ -158,8 +318,7 @@ extension AppState {
             requests: [initialReq]
         )
         apiCollections.append(col)
-        apiSelectedCollectionID = col.id
-        apiSelectedRequestID = initialReq.id
+        selectAPIRequest(id: initialReq.id, inCollection: col.id)
         saveAPIStudio()
         return col
     }
@@ -170,18 +329,26 @@ extension AppState {
 
     func loadAPIExample(_ template: APIStudioStore.ExampleTemplate) {
         ensureAPIStudioLoaded()
-        let ex = APIStudioStore.makeExample(template)
-        apiCollections.append(ex.collection)
+        var ex = APIStudioStore.makeExample(template)
+        var matchedEnvID: UUID?
         for env in ex.environments {
             if let existing = apiEnvironments.first(where: { $0.name == env.name }) {
                 apiActiveEnvironmentID = existing.id
+                matchedEnvID = existing.id
             } else {
                 apiEnvironments.append(env)
                 apiActiveEnvironmentID = env.id
+                matchedEnvID = env.id
             }
         }
-        apiSelectedCollectionID = ex.collection.id
-        apiSelectedRequestID = ex.collection.flattenedRequests().first?.request.id
+        // Auto-pin the example collection's matching environment so switching between examples works seamlessly
+        ex.collection.pinnedEnvironmentID = matchedEnvID
+        apiCollections.append(ex.collection)
+        if let firstReqID = ex.collection.flattenedRequests().first?.request.id {
+            selectAPIRequest(id: firstReqID, inCollection: ex.collection.id)
+        } else {
+            selectAPICollection(id: ex.collection.id)
+        }
         saveAPIStudio()
         isAPIStudioVisible = true
         showBanner("Loaded example: \(template.shortTitle)")
@@ -191,25 +358,33 @@ extension AppState {
         ensureAPIStudioLoaded()
         var lastCol: APICollection?
         for template in APIStudioStore.ExampleTemplate.allCases {
-            let ex = APIStudioStore.makeExample(template)
-            apiCollections.append(ex.collection)
-            lastCol = ex.collection
+            var ex = APIStudioStore.makeExample(template)
+            var matchedEnvID: UUID?
             for env in ex.environments {
-                if !apiEnvironments.contains(where: { $0.name == env.name }) {
+                if let existing = apiEnvironments.first(where: { $0.name == env.name }) {
+                    matchedEnvID = existing.id
+                } else {
                     apiEnvironments.append(env)
+                    matchedEnvID = env.id
                 }
             }
+            ex.collection.pinnedEnvironmentID = matchedEnvID
+            apiCollections.append(ex.collection)
+            lastCol = ex.collection
         }
         if let first = apiCollections.last(where: { $0.id == lastCol?.id }) ?? apiCollections.first {
-            apiSelectedCollectionID = first.id
-            apiSelectedRequestID = first.flattenedRequests().first?.request.id
+            if let reqID = first.flattenedRequests().first?.request.id {
+                selectAPIRequest(id: reqID, inCollection: first.id)
+            } else {
+                selectAPICollection(id: first.id)
+            }
         }
         if apiActiveEnvironmentID == nil {
             apiActiveEnvironmentID = apiEnvironments.first?.id
         }
         saveAPIStudio()
         isAPIStudioVisible = true
-        showBanner("Loaded all \(APIStudioStore.ExampleTemplate.allCases.count) runnable API example collections")
+        showBanner("Loaded all \(APIStudioStore.ExampleTemplate.allCases.count) runnable API example collections (environments auto-pinned)")
     }
 
     func generateSampleAPIImportFilesPanel() {
@@ -257,6 +432,8 @@ extension AppState {
                 name: f.name,
                 description: f.description,
                 auth: f.auth,
+                preRequestScript: f.preRequestScript,
+                postResponseScript: f.postResponseScript,
                 folders: f.folders.map(cloneFolder),
                 requests: f.requests.map { cloneRequest($0) }
             )
@@ -273,29 +450,55 @@ extension AppState {
             sourceFormat: src.sourceFormat,
             auth: src.auth,
             variables: src.variables,
+            preRequestScript: src.preRequestScript,
+            postResponseScript: src.postResponseScript,
+            pinnedEnvironmentID: src.pinnedEnvironmentID,
             folders: src.folders.map(cloneFolder),
             requests: src.requests.map(cloneRequest)
         )
         apiCollections.append(copy)
-        apiSelectedCollectionID = copy.id
-        apiSelectedRequestID = copy.flattenedRequests().first?.request.id
+        if let firstReqID = copy.flattenedRequests().first?.request.id {
+            selectAPIRequest(id: firstReqID, inCollection: copy.id)
+        } else {
+            selectAPICollection(id: copy.id)
+        }
         saveAPIStudio()
     }
 
     func deleteAPICollection(id: UUID) {
         apiCollections.removeAll(where: { $0.id == id })
         if apiSelectedCollectionID == id {
-            apiSelectedCollectionID = apiCollections.first?.id
-            apiSelectedRequestID = apiCollections.first?.flattenedRequests().first?.request.id
+            if let first = apiCollections.first {
+                if let rid = first.flattenedRequests().first?.request.id {
+                    selectAPIRequest(id: rid, inCollection: first.id)
+                } else {
+                    selectAPICollection(id: first.id)
+                }
+            } else {
+                apiSelectedCollectionID = nil
+                apiSelectedFolderID = nil
+                apiSelectedRequestID = nil
+                apiSelectionTarget = nil
+            }
         }
         saveAPIStudio()
     }
 
-    func addAPIFolder(name: String = "New Folder", inCollection collectionID: UUID, parentFolderID: UUID? = nil) {
-        guard let idx = apiCollections.firstIndex(where: { $0.id == collectionID }) else { return }
+    @discardableResult
+    func addAPIFolder(name: String = "New Folder", inCollection collectionID: UUID, parentFolderID: UUID? = nil) -> APIFolder? {
+        guard let idx = apiCollections.firstIndex(where: { $0.id == collectionID }) else { return nil }
         let folder = APIFolder(name: name)
         apiCollections[idx].appendFolder(folder, toFolderID: parentFolderID)
+        selectAPIFolder(id: folder.id, inCollection: collectionID)
         saveAPIStudio()
+        return folder
+    }
+
+    func updateAPIFolder(_ updated: APIFolder, inCollection collectionID: UUID) {
+        guard let idx = apiCollections.firstIndex(where: { $0.id == collectionID }) else { return }
+        if apiCollections[idx].updateFolder(updated) {
+            saveAPIStudio()
+        }
     }
 
     func renameAPIFolder(collectionID: UUID, folderID: UUID, newName: String) {
@@ -308,8 +511,14 @@ extension AppState {
     func deleteAPIFolder(collectionID: UUID, folderID: UUID) {
         guard let idx = apiCollections.firstIndex(where: { $0.id == collectionID }) else { return }
         apiCollections[idx].removeFolder(id: folderID)
-        if let rid = apiSelectedRequestID, apiCollections[idx].request(withID: rid) == nil {
-            apiSelectedRequestID = apiCollections[idx].flattenedRequests().first?.request.id
+        if apiSelectedFolderID == folderID {
+            selectAPICollection(id: collectionID)
+        } else if let rid = apiSelectedRequestID, apiCollections[idx].request(withID: rid) == nil {
+            if let fallback = apiCollections[idx].flattenedRequests().first?.request.id {
+                selectAPIRequest(id: fallback, inCollection: collectionID)
+            } else {
+                selectAPICollection(id: collectionID)
+            }
         }
         saveAPIStudio()
     }
@@ -325,8 +534,7 @@ extension AppState {
         guard let idx = apiCollections.firstIndex(where: { $0.id == collectionID }) else { return nil }
         let req = APIRequestItem(name: name, method: method, url: url)
         apiCollections[idx].appendRequest(req, toFolderID: folderID)
-        apiSelectedCollectionID = collectionID
-        apiSelectedRequestID = req.id
+        selectAPIRequest(id: req.id, inCollection: collectionID)
         saveAPIStudio()
         return req
     }
@@ -353,7 +561,7 @@ extension AppState {
         copy.id = UUID()
         copy.name = "\(found.request.name) Copy"
         apiCollections[idx].appendRequest(copy, toFolderID: nil)
-        apiSelectedRequestID = copy.id
+        selectAPIRequest(id: copy.id, inCollection: collectionID)
         saveAPIStudio()
     }
 
@@ -361,7 +569,11 @@ extension AppState {
         guard let idx = apiCollections.firstIndex(where: { $0.id == collectionID }) else { return }
         apiCollections[idx].removeRequest(id: id)
         if apiSelectedRequestID == id {
-            apiSelectedRequestID = apiCollections[idx].flattenedRequests().first?.request.id
+            if let fallback = apiCollections[idx].flattenedRequests().first?.request.id {
+                selectAPIRequest(id: fallback, inCollection: collectionID)
+            } else {
+                selectAPICollection(id: collectionID)
+            }
         }
         saveAPIStudio()
     }
@@ -408,6 +620,9 @@ extension AppState {
         if apiActiveEnvironmentID == id {
             apiActiveEnvironmentID = apiEnvironments.first?.id
         }
+        for idx in apiCollections.indices where apiCollections[idx].pinnedEnvironmentID == id {
+            apiCollections[idx].pinnedEnvironmentID = nil
+        }
         saveAPIStudio()
     }
 
@@ -441,8 +656,11 @@ extension AppState {
                 lastFormat = outcome.detectedFormat
                 for col in outcome.collections {
                     apiCollections.append(col)
-                    apiSelectedCollectionID = col.id
-                    apiSelectedRequestID = col.flattenedRequests().first?.request.id
+                    if let firstReqID = col.flattenedRequests().first?.request.id {
+                        selectAPIRequest(id: firstReqID, inCollection: col.id)
+                    } else {
+                        selectAPICollection(id: col.id)
+                    }
                     importedCollections += 1
                 }
                 for env in outcome.environments {
@@ -482,13 +700,17 @@ extension AppState {
             for req in parsed {
                 apiCollections[idx].appendRequest(req, toFolderID: nil)
             }
-            apiSelectedCollectionID = cid
-            apiSelectedRequestID = parsed.first?.id
+            if let first = parsed.first {
+                selectAPIRequest(id: first.id, inCollection: cid)
+            }
         } else {
             let col = APICollection(name: "Imported cURL", sourceFormat: .curl, requests: parsed)
             apiCollections.append(col)
-            apiSelectedCollectionID = col.id
-            apiSelectedRequestID = parsed.first?.id
+            if let first = parsed.first {
+                selectAPIRequest(id: first.id, inCollection: col.id)
+            } else {
+                selectAPICollection(id: col.id)
+            }
         }
         saveAPIStudio()
         isAPIStudioVisible = true
@@ -512,7 +734,7 @@ extension AppState {
             case .postmanV21:
                 data = try APIFormatCodec.exportPostmanCollectionV21(collection)
             case .insomniaV4:
-                data = try APIFormatCodec.exportInsomniaV4(collection: collection, environment: activeAPIEnvironment, redactSecrets: redactSecrets)
+                data = try APIFormatCodec.exportInsomniaV4(collection: collection, environment: effectiveAPIEnvironment(for: collection).environment, redactSecrets: redactSecrets)
             case .httpFile:
                 data = Data(APIFormatCodec.exportHTTPFile(collection).utf8)
             case .ceptraBundle:
@@ -561,11 +783,13 @@ extension AppState {
         apiExecutionTask?.cancel()
         isAPIRunning = true
         apiCollectionRunProgress = nil
-        let mergedVars = APIVariableResolver.mergedVariables(collection: ctx.collection, environment: activeAPIEnvironment)
+        let effectiveEnv = effectiveAPIEnvironment(for: ctx.collection).environment
+        let mergedVars = APIVariableResolver.mergedVariables(collection: ctx.collection, environment: effectiveEnv)
         let req = ctx.request
         let auth = ctx.effectiveAuth
         let colID = ctx.collection.id
-        let envID = apiActiveEnvironmentID
+        let envID = effectiveEnv?.id
+        let ancestorScripts = ctx.collection.ancestorScripts(forRequestID: req.id)
         let opts = apiRunOptions
 
         apiExecutionTask = Task { [weak self] in
@@ -573,6 +797,7 @@ extension AppState {
                 request: req,
                 effectiveAuth: auth,
                 variables: mergedVars,
+                inheritedPostResponseScripts: ancestorScripts.postScripts,
                 options: opts
             )
             guard let self, !Task.isCancelled else { return }
@@ -581,8 +806,15 @@ extension AppState {
             if self.apiExecutionHistory.count > 40 {
                 self.apiExecutionHistory.removeLast(self.apiExecutionHistory.count - 40)
             }
+            var allExtractors = req.extractors
+            for script in ancestorScripts.postScripts {
+                let (_, inheritedExts) = APIFormatCodec.parsePostmanTestScriptHints(script)
+                for e in inheritedExts where !allExtractors.contains(where: { $0.targetVariableName == e.targetVariableName && $0.expression == e.expression }) {
+                    allExtractors.append(e)
+                }
+            }
             self.applyExtractedVariables(
-                from: req.extractors,
+                from: allExtractors,
                 values: result.extractedVariables,
                 collectionID: colID,
                 environmentID: envID
@@ -596,9 +828,10 @@ extension AppState {
         apiExecutionTask?.cancel()
         isAPIRunning = true
         apiCollectionRunSummary = nil
-        apiCollectionRunProgress = (0, max(1, col.totalRequestCount))
-        let activeEnv = activeAPIEnvironment
-        let envID = activeEnv?.id
+        let totalExpected = folderID.flatMap { col.folder(withID: $0)?.totalRequestCount } ?? col.totalRequestCount
+        apiCollectionRunProgress = (0, max(1, totalExpected))
+        let effectiveEnv = effectiveAPIEnvironment(for: col).environment
+        let envID = effectiveEnv?.id
         let opts = apiRunOptions
 
         apiExecutionTask = Task { [weak self] in
@@ -606,7 +839,7 @@ extension AppState {
             let outcome = await APIRequestRunner.runCollection(
                 col,
                 folderID: folderID,
-                environment: activeEnv,
+                environment: effectiveEnv,
                 options: opts,
                 onProgress: { [weak weakSelf] completed, total, latest in
                     Task { @MainActor in
@@ -713,7 +946,7 @@ extension AppState {
         let framework = activeFramework
         let generated = APICodeGenerator.generateTestFile(
             for: collection,
-            environment: activeAPIEnvironment,
+            environment: effectiveAPIEnvironment(for: collection).environment,
             framework: framework
         )
 
