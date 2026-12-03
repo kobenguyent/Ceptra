@@ -510,6 +510,24 @@ public struct APIFolder: Identifiable, Codable, Equatable, Hashable, Sendable {
         return nil
     }
 
+    public func ancestorScriptUnits(forRequestID targetID: UUID) -> (preScripts: [APIScriptUnit], postScripts: [APIScriptUnit])? {
+        let pre: [APIScriptUnit] = preRequestScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? []
+            : [APIScriptUnit(sourceLabel: "Folder: \(name) (Pre-request)", code: preRequestScript)]
+        let post: [APIScriptUnit] = postResponseScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? []
+            : [APIScriptUnit(sourceLabel: "Folder: \(name) (Post-response)", code: postResponseScript)]
+        if requests.contains(where: { $0.id == targetID }) {
+            return (pre, post)
+        }
+        for sub in folders {
+            if let child = sub.ancestorScriptUnits(forRequestID: targetID) {
+                return (pre + child.preScripts, post + child.postScripts)
+            }
+        }
+        return nil
+    }
+
     public func ancestorPath(forFolderID targetID: UUID) -> [String]? {
         if id == targetID { return [name] }
         for sub in folders {
@@ -751,6 +769,24 @@ public struct APICollection: Identifiable, Codable, Equatable, Hashable, Sendabl
         return (colPre, colPost)
     }
 
+    public func ancestorScriptUnits(forRequestID targetID: UUID) -> (preScripts: [APIScriptUnit], postScripts: [APIScriptUnit]) {
+        let colPre: [APIScriptUnit] = preRequestScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? []
+            : [APIScriptUnit(sourceLabel: "Collection: \(name) (Pre-request)", code: preRequestScript)]
+        let colPost: [APIScriptUnit] = postResponseScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? []
+            : [APIScriptUnit(sourceLabel: "Collection: \(name) (Post-response)", code: postResponseScript)]
+        if requests.contains(where: { $0.id == targetID }) {
+            return (colPre, colPost)
+        }
+        for folder in folders {
+            if let folderScripts = folder.ancestorScriptUnits(forRequestID: targetID) {
+                return (colPre + folderScripts.preScripts, colPost + folderScripts.postScripts)
+            }
+        }
+        return (colPre, colPost)
+    }
+
     public func ancestorPath(forFolderID targetID: UUID) -> [String] {
         for folder in folders {
             if let path = folder.ancestorPath(forFolderID: targetID) {
@@ -906,6 +942,10 @@ public struct APICollection: Identifiable, Codable, Equatable, Hashable, Sendabl
         }
         updatedAt = Date()
     }
+    public mutating func unsetVariable(key: String) {
+        variables.removeAll { $0.key == key }
+        updatedAt = Date()
+    }
 }
 
 public struct APIEnvironmentVariable: Identifiable, Codable, Equatable, Hashable, Sendable {
@@ -969,6 +1009,10 @@ public struct APIEnvironment: Identifiable, Codable, Equatable, Hashable, Sendab
         }
         updatedAt = Date()
     }
+    public mutating func unsetVariable(key: String) {
+        variables.removeAll { $0.key == key }
+        updatedAt = Date()
+    }
 }
 
 public struct APICookieItem: Identifiable, Codable, Equatable, Hashable, Sendable {
@@ -1021,6 +1065,35 @@ public struct APIAssertionResult: Identifiable, Codable, Equatable, Hashable, Se
     }
 }
 
+public struct APIScriptLogEntry: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public enum Level: String, Codable, Equatable, Hashable, Sendable {
+        case log
+        case info
+        case warn
+        case error
+    }
+
+    public let id: UUID
+    public let level: Level
+    public let source: String
+    public let message: String
+    public let timestamp: Date
+
+    public init(
+        id: UUID = UUID(),
+        level: Level = .log,
+        source: String = "Script",
+        message: String,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.level = level
+        self.source = source
+        self.message = message
+        self.timestamp = timestamp
+    }
+}
+
 public struct APIExecutionResult: Identifiable, Codable, Equatable, Hashable, Sendable {
     public let id: UUID
     public let requestID: UUID
@@ -1042,6 +1115,11 @@ public struct APIExecutionResult: Identifiable, Codable, Equatable, Hashable, Se
     public let timings: TimeTravelNetworkTimings?
     public let assertionResults: [APIAssertionResult]
     public let extractedVariables: [String: String]
+    public let environmentUpdates: [String: String]
+    public let environmentUnsets: [String]
+    public let collectionUpdates: [String: String]
+    public let collectionUnsets: [String]
+    public let scriptLogs: [APIScriptLogEntry]
     public let errorMessage: String?
     public let startedAt: Date
     public let finishedAt: Date
@@ -1067,6 +1145,11 @@ public struct APIExecutionResult: Identifiable, Codable, Equatable, Hashable, Se
         timings: TimeTravelNetworkTimings? = nil,
         assertionResults: [APIAssertionResult] = [],
         extractedVariables: [String: String] = [:],
+        environmentUpdates: [String: String] = [:],
+        environmentUnsets: [String] = [],
+        collectionUpdates: [String: String] = [:],
+        collectionUnsets: [String] = [],
+        scriptLogs: [APIScriptLogEntry] = [],
         errorMessage: String? = nil,
         startedAt: Date = Date(),
         finishedAt: Date = Date()
@@ -1091,9 +1174,54 @@ public struct APIExecutionResult: Identifiable, Codable, Equatable, Hashable, Se
         self.timings = timings
         self.assertionResults = assertionResults
         self.extractedVariables = extractedVariables
+        self.environmentUpdates = environmentUpdates
+        self.environmentUnsets = environmentUnsets
+        self.collectionUpdates = collectionUpdates
+        self.collectionUnsets = collectionUnsets
+        self.scriptLogs = scriptLogs
         self.errorMessage = errorMessage
         self.startedAt = startedAt
         self.finishedAt = finishedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, requestID, requestName, folderPath, method, resolvedURL, requestHeaders, requestBody
+        case statusCode, statusText, responseHeaders, cookies, responseBody, prettyResponseBody
+        case responseBodyByteCount, isBinaryResponse, durationMs, timings, assertionResults
+        case extractedVariables, environmentUpdates, environmentUnsets, collectionUpdates
+        case collectionUnsets, scriptLogs, errorMessage, startedAt, finishedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        requestID = try c.decode(UUID.self, forKey: .requestID)
+        requestName = try c.decode(String.self, forKey: .requestName)
+        folderPath = try c.decodeIfPresent(String.self, forKey: .folderPath) ?? ""
+        method = try c.decode(APIHTTPMethod.self, forKey: .method)
+        resolvedURL = try c.decode(String.self, forKey: .resolvedURL)
+        requestHeaders = try c.decodeIfPresent([String: String].self, forKey: .requestHeaders) ?? [:]
+        requestBody = try c.decodeIfPresent(String.self, forKey: .requestBody)
+        statusCode = try c.decodeIfPresent(Int.self, forKey: .statusCode)
+        statusText = try c.decodeIfPresent(String.self, forKey: .statusText)
+        responseHeaders = try c.decodeIfPresent([APIKeyValueItem].self, forKey: .responseHeaders) ?? []
+        cookies = try c.decodeIfPresent([APICookieItem].self, forKey: .cookies) ?? []
+        responseBody = try c.decodeIfPresent(String.self, forKey: .responseBody) ?? ""
+        prettyResponseBody = try c.decodeIfPresent(String.self, forKey: .prettyResponseBody) ?? ""
+        responseBodyByteCount = try c.decodeIfPresent(Int.self, forKey: .responseBodyByteCount) ?? 0
+        isBinaryResponse = try c.decodeIfPresent(Bool.self, forKey: .isBinaryResponse) ?? false
+        durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs) ?? 0
+        timings = try c.decodeIfPresent(TimeTravelNetworkTimings.self, forKey: .timings)
+        assertionResults = try c.decodeIfPresent([APIAssertionResult].self, forKey: .assertionResults) ?? []
+        extractedVariables = try c.decodeIfPresent([String: String].self, forKey: .extractedVariables) ?? [:]
+        environmentUpdates = try c.decodeIfPresent([String: String].self, forKey: .environmentUpdates) ?? [:]
+        environmentUnsets = try c.decodeIfPresent([String].self, forKey: .environmentUnsets) ?? []
+        collectionUpdates = try c.decodeIfPresent([String: String].self, forKey: .collectionUpdates) ?? [:]
+        collectionUnsets = try c.decodeIfPresent([String].self, forKey: .collectionUnsets) ?? []
+        scriptLogs = try c.decodeIfPresent([APIScriptLogEntry].self, forKey: .scriptLogs) ?? []
+        errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+        startedAt = try c.decodeIfPresent(Date.self, forKey: .startedAt) ?? Date()
+        finishedAt = try c.decodeIfPresent(Date.self, forKey: .finishedAt) ?? Date()
     }
 
     public var allAssertionsPassed: Bool {

@@ -191,6 +191,42 @@ struct APIScriptsPairEditorView: View {
                             .padding(.vertical, 1)
                             .background(CeptraTheme.accentWarm.opacity(0.14), in: Capsule())
                         Spacer()
+                        Menu {
+                            Button("Set Environment Variable") {
+                                appendSnippet(&preRequestScript, "pm.environment.set('timestamp', Date.now());")
+                            }
+                            Button("Add Dynamic Request Header") {
+                                appendSnippet(&preRequestScript, "pm.request.headers.upsert({ key: 'X-Request-Time', value: String(Date.now()) });")
+                            }
+                            Button("HMAC-SHA256 Signature (CryptoJS)") {
+                                appendSnippet(&preRequestScript, """
+                                const secret = pm.environment.get('apiSecret') || 'secret';
+                                const sig = CryptoJS.HmacSHA256(pm.request.body.raw || '', secret).toString(CryptoJS.enc.Hex);
+                                pm.request.headers.upsert({ key: 'X-Signature', value: sig });
+                                """)
+                            }
+                            Button("Fetch Token via pm.sendRequest") {
+                                appendSnippet(&preRequestScript, """
+                                pm.sendRequest({
+                                  url: pm.variables.replaceIn('{{baseUrl}}/auth/token'),
+                                  method: 'POST',
+                                  header: { 'Content-Type': 'application/json' },
+                                  body: { mode: 'raw', raw: JSON.stringify({ grant_type: 'client_credentials' }) }
+                                }, (err, res) => {
+                                  if (!err && res.code === 200) {
+                                    pm.environment.set('authToken', res.json().access_token);
+                                  }
+                                });
+                                """)
+                            }
+                        } label: {
+                            Label("Snippets", systemImage: "text.badge.plus")
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .menuStyle(.borderedButton)
+                        .controlSize(.mini)
+                        .fixedSize()
+
                         Button {
                             preRequestScript = APICodeFormatter.beautify(preRequestScript, language: .javascript)
                         } label: {
@@ -205,7 +241,7 @@ struct APIScriptsPairEditorView: View {
                     APISyntaxCodeEditor(
                         text: $preRequestScript,
                         language: .javascript,
-                        placeholder: "// Runs before each request (preserved on Postman v2.1 export)\n// pm.environment.set('timestamp', Date.now());",
+                        placeholder: "// Runs before each request via native JavaScriptCore\n// pm.environment.set('timestamp', Date.now());\n// pm.request.headers.upsert({ key: 'X-Trace', value: pm.variables.replaceIn('{{$guid}}') });",
                         fontSize: 11.5
                     )
                 }
@@ -223,6 +259,48 @@ struct APIScriptsPairEditorView: View {
                             .padding(.vertical, 1)
                             .background(CeptraTheme.accentWarm.opacity(0.14), in: Capsule())
                         Spacer()
+                        Menu {
+                            Button("Status Code is 200") {
+                                appendSnippet(&postResponseScript, """
+                                pm.test('Status code is 200', () => {
+                                  pm.response.to.have.status(200);
+                                });
+                                """)
+                            }
+                            Button("Assert JSON Field (pm.expect)") {
+                                appendSnippet(&postResponseScript, """
+                                pm.test('Response has valid JSON id', () => {
+                                  const json = pm.response.json();
+                                  pm.expect(json).to.have.property('id');
+                                });
+                                """)
+                            }
+                            Button("Save Field to Environment") {
+                                appendSnippet(&postResponseScript, """
+                                const data = pm.response.json();
+                                if (data && data.id !== undefined) {
+                                  pm.environment.set('lastId', data.id);
+                                }
+                                """)
+                            }
+                            Button("Response Time < 500ms") {
+                                appendSnippet(&postResponseScript, """
+                                pm.test('Response time is below 500ms', () => {
+                                  pm.expect(pm.response.responseTime).to.be.below(500);
+                                });
+                                """)
+                            }
+                            Button("Log Response to Console") {
+                                appendSnippet(&postResponseScript, "console.log('Status:', pm.response.code, 'Body:', pm.response.json());")
+                            }
+                        } label: {
+                            Label("Snippets", systemImage: "text.badge.plus")
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .menuStyle(.borderedButton)
+                        .controlSize(.mini)
+                        .fixedSize()
+
                         if let onExtractRules, !postResponseScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             Button("Extract Rules") {
                                 onExtractRules()
@@ -245,13 +323,22 @@ struct APIScriptsPairEditorView: View {
                     APISyntaxCodeEditor(
                         text: $postResponseScript,
                         language: .javascript,
-                        placeholder: "// pm.test('Status is 200', () => pm.response.to.have.status(200));\n// pm.environment.set('token', pm.response.json().token);",
+                        placeholder: "// Runs after response via native JavaScriptCore\n// pm.test('Status is 200', () => pm.response.to.have.status(200));\n// pm.environment.set('token', pm.response.json().token);",
                         fontSize: 11.5
                     )
                 }
             }
         }
         .padding(12)
+    }
+
+    private func appendSnippet(_ target: inout String, _ snippet: String) {
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            target = snippet
+        } else {
+            target = target.hasSuffix("\n") ? (target + "\n" + snippet) : (target + "\n\n" + snippet)
+        }
     }
 }
 
@@ -449,7 +536,7 @@ struct APICollectionEditorView: View {
                         get: { collection.postResponseScript },
                         set: { var copy = collection; copy.postResponseScript = $0; copy.updatedAt = Date(); appState.updateAPICollection(copy) }
                     ),
-                    scopeDescription: "Collection scripts apply to every request in \"\(collection.name)\". Supported pm.test(...) assertions and pm.environment.set(...) extractors evaluate automatically on send & collection runs, and export cleanly to Postman v2.1."
+                    scopeDescription: "Collection scripts execute in Ceptra's native JavaScriptCore pm.* sandbox before/after every request in \"\(collection.name)\" (pm.environment, pm.collectionVariables, pm.request, pm.response, pm.test, pm.expect, pm.sendRequest, CryptoJS, console.log) and round-trip on Postman v2.1 export."
                 )
             }
         }

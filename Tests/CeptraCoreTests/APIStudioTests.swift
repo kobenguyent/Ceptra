@@ -753,4 +753,251 @@ final class APIStudioTests: XCTestCase {
         XCTAssertTrue(jsonSpans.contains(where: { $0.kind == .property }))
         XCTAssertTrue(jsonSpans.contains(where: { $0.kind == .string }))
     }
+
+    // MARK: - 10. JavaScriptCore Postman `pm.*` Runtime (Pre-request, Post-response, Chai `pm.expect`, CryptoJS, Console)
+
+    func testPostmanScriptRuntimeSupportsPMAPIsChaiExpectCryptoJSAndErrorCapture() async throws {
+        let reqID = UUID()
+        let respSnap = APIScriptResponseSnapshot(
+            statusCode: 200,
+            statusText: "OK",
+            headers: [APIKeyValueItem(key: "Content-Type", value: "application/json; charset=utf-8")],
+            cookies: [APICookieItem(name: "session", value: "xyz")],
+            body: #"{"id":42,"user":{"name":"Ada","roles":["admin","qa"]},"active":true}"#,
+            responseTimeMs: 120,
+            responseSizeBytes: 69
+        )
+
+        let script = #"""
+        console.log('Checking response for', pm.info.requestName);
+        const body = pm.response.json();
+
+        pm.test('Status & headers valid', () => {
+          pm.response.to.have.status(200);
+          pm.response.to.be.ok;
+          pm.response.to.be.json;
+          pm.response.to.have.header('content-type', 'application/json');
+          pm.response.to.have.jsonBody('user.name', 'Ada');
+        });
+
+        pm.test('Chai pm.expect assertions', () => {
+          pm.expect(body.id).to.equal(42);
+          pm.expect(body.user.name).to.be.a('string').and.include('Ad');
+          pm.expect(body.user.roles).to.be.an('array').and.have.lengthOf(2);
+          pm.expect(body.user.roles).to.have.lengthOf.above(1);
+          pm.expect(body).to.have.nested.property('user.name', 'Ada');
+          pm.expect(body.user).to.include.keys('name', 'roles');
+          pm.expect(pm.response.responseTime).to.be.below(500);
+          pm.expect(pm.response.code).to.be.oneOf([200, 201]);
+          pm.expect(body.active).to.be.true;
+          pm.expect(body.missing).to.be.undefined;
+        });
+
+        pm.test('Intentional failure reports message', () => {
+          pm.expect(body.id).to.equal(999);
+        });
+
+        // Variables, Base64, CryptoJS HMAC, template replaceIn & legacy globals
+        pm.environment.set('extractedUserId', body.id);
+        pm.environment.unset('staleKey');
+        pm.collectionVariables.set('b64User', btoa(body.user.name));
+        pm.collectionVariables.set('decodedUser', atob(btoa(body.user.name)));
+        const sig = CryptoJS.HmacSHA256('hello', 'secret').toString(CryptoJS.enc.Hex);
+        pm.environment.set('hmacSig', sig);
+        pm.environment.set('resolvedTpl', pm.variables.replaceIn('{{baseUrl}}/users/{{extractedUserId}}'));
+        tests['Legacy test syntax passes'] = responseCode.code === 200;
+        """#
+
+        let ctx = APIScriptExecutionContext(
+            phase: .postResponse,
+            requestID: reqID,
+            requestName: "Get User",
+            method: "GET",
+            url: "https://api.example.com/users/42",
+            headers: ["Accept": "application/json"],
+            bodyMode: "none",
+            rawBody: "",
+            authType: "none",
+            environmentVariables: ["baseUrl": "https://api.example.com", "staleKey": "old"],
+            collectionVariables: ["colVar": "v1"],
+            response: respSnap
+        )
+
+        let outcome = await APIScriptRuntime.run(
+            scripts: [APIScriptUnit(sourceLabel: "Request: Get User (Post-response)", code: script)],
+            context: ctx
+        )
+
+        XCTAssertEqual(outcome.assertions.count, 4)
+        XCTAssertEqual(outcome.assertions[0].title, "Status & headers valid")
+        XCTAssertTrue(outcome.assertions[0].passed)
+        XCTAssertEqual(outcome.assertions[1].title, "Chai pm.expect assertions")
+        XCTAssertTrue(outcome.assertions[1].passed)
+        XCTAssertEqual(outcome.assertions[2].title, "Intentional failure reports message")
+        XCTAssertFalse(outcome.assertions[2].passed)
+        XCTAssertTrue(outcome.assertions[2].message?.contains("999") == true)
+        XCTAssertEqual(outcome.assertions[3].title, "Legacy test syntax passes")
+        XCTAssertTrue(outcome.assertions[3].passed)
+
+        XCTAssertEqual(outcome.environmentUpdates["extractedUserId"], "42")
+        XCTAssertEqual(outcome.environmentUnsets, ["staleKey"])
+        XCTAssertEqual(outcome.collectionUpdates["b64User"], "QWRh")
+        XCTAssertEqual(outcome.collectionUpdates["decodedUser"], "Ada")
+        XCTAssertEqual(outcome.environmentUpdates["hmacSig"], "88aab3ede8d3adf94d26ab90d3bafd4a2083070c3bcce9c014ee04a443847c0b")
+        XCTAssertEqual(outcome.environmentUpdates["resolvedTpl"], "https://api.example.com/users/42")
+        XCTAssertTrue(outcome.logs.contains(where: { $0.message.contains("Checking response for Get User") }))
+
+        // Syntax/runtime error is safely captured without crashing
+        let broken = await APIScriptRuntime.run(
+            scripts: [APIScriptUnit(sourceLabel: "Broken Script", code: "nonExistentSymbol.boom();")],
+            context: ctx
+        )
+        XCTAssertTrue(broken.logs.contains(where: { $0.level == .error && $0.message.contains("nonExistentSymbol") }))
+        XCTAssertTrue(broken.assertions.contains(where: { !$0.passed && $0.title.contains("Broken Script") }))
+    }
+
+    func testLiveLocalhostPreRequestAndPostResponsePMScriptsWithSendRequestAndChaining() async throws {
+        let pythonExec = "/usr/bin/python3"
+        guard FileManager.default.isExecutableFile(atPath: pythonExec) else {
+            throw XCTSkip("python3 not installed on host")
+        }
+
+        let serverScript = #"""
+        import http.server, json
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_POST(self):
+                if self.path == "/token":
+                    body = json.dumps({"access_token": "live-pm-token-999"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+            def do_GET(self):
+                auth = self.headers.get("Authorization", "")
+                sig = self.headers.get("X-Signature", "")
+                trace = self.headers.get("X-Trace", "")
+                payload = {
+                    "path": self.path,
+                    "auth": auth,
+                    "sig": sig,
+                    "trace": trace,
+                    "nextItem": "item-777"
+                }
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200 if auth == "Bearer live-pm-token-999" else 401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        print(srv.server_address[1], flush=True)
+        srv.serve_forever()
+        """#
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pythonExec)
+        proc.arguments = ["-u", "-c", serverScript]
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = Pipe()
+        try proc.run()
+        defer { proc.terminate() }
+
+        var portBuf = Data()
+        while true {
+            let chunk = outPipe.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            portBuf.append(chunk)
+            if portBuf.contains(10) { break }
+        }
+        let port = try XCTUnwrap(Int((String(data: portBuf, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)))
+
+        let env = APIEnvironment(name: "Local", variables: [
+            APIEnvironmentVariable(key: "baseUrl", initialValue: "http://127.0.0.1:\(port)")
+        ])
+
+        // Root collection pre-request fetches token via `pm.sendRequest` and signs with CryptoJS
+        let colPreScript = #"""
+        if (!pm.environment.get('apiToken')) {
+          pm.sendRequest({
+            url: pm.variables.replaceIn('{{baseUrl}}/token'),
+            method: 'POST'
+          }, (err, res) => {
+            if (!err && res.code === 200) {
+              pm.environment.set('apiToken', res.json().access_token);
+            }
+          });
+        }
+        const sig = CryptoJS.SHA256('ceptra-signed').toString(CryptoJS.enc.Hex);
+        pm.request.headers.upsert({ key: 'X-Signature', value: sig });
+        """#
+
+        let folderPostScript = #"""
+        pm.test('Folder invariant: 200 OK', () => {
+          pm.response.to.have.status(200);
+        });
+        """#
+
+        let req1 = APIRequestItem(
+            name: "First Request",
+            method: .get,
+            url: "{{baseUrl}}/first",
+            auth: .inherit,
+            preRequestScript: #"""
+            pm.collectionVariables.set('traceId', 'trace-42');
+            pm.request.headers.upsert({ key: 'X-Trace', value: '{{traceId}}' });
+            console.log('Pre-request trace set');
+            """#,
+            postResponseScript: #"""
+            const data = pm.response.json();
+            pm.test('Echoed pre-request headers & token', () => {
+              pm.expect(data.auth).to.equal('Bearer live-pm-token-999');
+              pm.expect(data.trace).to.equal('trace-42');
+              pm.expect(data.sig).to.be.a('string').and.have.lengthOf(64);
+            });
+            pm.environment.set('chainedItem', data.nextItem);
+            """#
+        )
+
+        let req2 = APIRequestItem(
+            name: "Chained Request",
+            method: .get,
+            url: "{{baseUrl}}/items/{{chainedItem}}",
+            auth: .inherit,
+            postResponseScript: #"""
+            pm.test('Received chained item path', () => {
+              pm.expect(pm.response.json().path).to.equal('/items/item-777');
+            });
+            """#
+        )
+
+        let folder = APIFolder(
+            name: "Protected",
+            postResponseScript: folderPostScript,
+            requests: [req1, req2]
+        )
+        let col = APICollection(
+            name: "PM Script Suite",
+            auth: APIAuthConfig(kind: .bearer, bearerToken: "{{apiToken}}"),
+            preRequestScript: colPreScript,
+            folders: [folder]
+        )
+
+        let run = await APIRequestRunner.runCollection(col, environment: env)
+        XCTAssertEqual(run.summary.results.count, 2)
+        XCTAssertEqual(run.summary.passedCount, 2, "Expected both scripted requests to pass: \(run.summary.results.map { ($0.requestName, $0.statusCode, $0.assertionResults, $0.scriptLogs) })")
+        XCTAssertEqual(run.summary.failedCount, 0)
+        XCTAssertEqual(run.environmentUpdates["apiToken"], "live-pm-token-999")
+        XCTAssertEqual(run.environmentUpdates["chainedItem"], "item-777")
+        XCTAssertEqual(run.collectionUpdates["traceId"], "trace-42")
+        XCTAssertTrue(run.summary.results[0].scriptLogs.contains(where: { $0.message.contains("Pre-request trace set") }))
+        XCTAssertEqual(run.summary.results[0].assertionResults.count, 2) // Folder invariant + Request test
+        XCTAssertEqual(run.summary.results[1].assertionResults.count, 2) // Folder invariant + Chained test
+    }
 }

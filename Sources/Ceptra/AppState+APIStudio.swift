@@ -785,11 +785,21 @@ extension AppState {
         apiCollectionRunProgress = nil
         let effectiveEnv = effectiveAPIEnvironment(for: ctx.collection).environment
         let mergedVars = APIVariableResolver.mergedVariables(collection: ctx.collection, environment: effectiveEnv)
+        var colVars: [String: String] = [:]
+        for item in ctx.collection.variables where item.isEnabled && !item.key.trimmingCharacters(in: .whitespaces).isEmpty {
+            colVars[item.key] = item.value
+        }
+        var envVars: [String: String] = [:]
+        if let effectiveEnv {
+            for item in effectiveEnv.variables where item.isEnabled && !item.key.trimmingCharacters(in: .whitespaces).isEmpty {
+                envVars[item.key] = item.effectiveValue
+            }
+        }
         let req = ctx.request
         let auth = ctx.effectiveAuth
         let colID = ctx.collection.id
         let envID = effectiveEnv?.id
-        let ancestorScripts = ctx.collection.ancestorScripts(forRequestID: req.id)
+        let ancestorScripts = ctx.collection.ancestorScriptUnits(forRequestID: req.id)
         let opts = apiRunOptions
 
         apiExecutionTask = Task { [weak self] in
@@ -797,6 +807,9 @@ extension AppState {
                 request: req,
                 effectiveAuth: auth,
                 variables: mergedVars,
+                collectionVariables: colVars,
+                environmentVariables: envVars,
+                inheritedPreRequestScripts: ancestorScripts.preScripts,
                 inheritedPostResponseScripts: ancestorScripts.postScripts,
                 options: opts
             )
@@ -806,16 +819,8 @@ extension AppState {
             if self.apiExecutionHistory.count > 40 {
                 self.apiExecutionHistory.removeLast(self.apiExecutionHistory.count - 40)
             }
-            var allExtractors = req.extractors
-            for script in ancestorScripts.postScripts {
-                let (_, inheritedExts) = APIFormatCodec.parsePostmanTestScriptHints(script)
-                for e in inheritedExts where !allExtractors.contains(where: { $0.targetVariableName == e.targetVariableName && $0.expression == e.expression }) {
-                    allExtractors.append(e)
-                }
-            }
-            self.applyExtractedVariables(
-                from: allExtractors,
-                values: result.extractedVariables,
+            self.applyExecutionVariableMutations(
+                result: result,
                 collectionID: colID,
                 environmentID: envID
             )
@@ -854,19 +859,41 @@ extension AppState {
             if self.apiExecutionHistory.count > 60 {
                 self.apiExecutionHistory.removeLast(self.apiExecutionHistory.count - 60)
             }
-            if let envID, !outcome.environmentUpdates.isEmpty,
-               let eIdx = self.apiEnvironments.firstIndex(where: { $0.id == envID }) {
+            var didPersistVarChanges = false
+            var targetEnvID = envID
+            if targetEnvID == nil && self.apiEnvironments.isEmpty && !outcome.environmentUpdates.isEmpty {
+                let created = APIEnvironment(name: "Default Environment")
+                self.apiEnvironments.append(created)
+                self.apiActiveEnvironmentID = created.id
+                targetEnvID = created.id
+                didPersistVarChanges = true
+            }
+            if let targetEnvID,
+               let eIdx = self.apiEnvironments.firstIndex(where: { $0.id == targetEnvID }) {
+                for res in outcome.summary.results {
+                    for k in res.environmentUnsets where outcome.environmentUpdates[k] == nil {
+                        self.apiEnvironments[eIdx].unsetVariable(key: k)
+                        didPersistVarChanges = true
+                    }
+                }
                 for (k, v) in outcome.environmentUpdates {
                     self.apiEnvironments[eIdx].setVariable(key: k, value: v)
+                    didPersistVarChanges = true
                 }
             }
-            if !outcome.collectionUpdates.isEmpty,
-               let cIdx = self.apiCollections.firstIndex(where: { $0.id == collectionID }) {
+            if let cIdx = self.apiCollections.firstIndex(where: { $0.id == collectionID }) {
+                for res in outcome.summary.results {
+                    for k in res.collectionUnsets where outcome.collectionUpdates[k] == nil {
+                        self.apiCollections[cIdx].unsetVariable(key: k)
+                        didPersistVarChanges = true
+                    }
+                }
                 for (k, v) in outcome.collectionUpdates {
                     self.apiCollections[cIdx].setVariable(key: k, value: v)
+                    didPersistVarChanges = true
                 }
             }
-            if !outcome.environmentUpdates.isEmpty || !outcome.collectionUpdates.isEmpty {
+            if didPersistVarChanges {
                 self.saveAPIStudio()
             }
             self.isAPIRunning = false
@@ -882,30 +909,49 @@ extension AppState {
         apiCollectionRunProgress = nil
     }
 
-    private func applyExtractedVariables(
-        from extractors: [APIVariableExtractor],
-        values: [String: String],
+    private func applyExecutionVariableMutations(
+        result: APIExecutionResult,
         collectionID: UUID,
         environmentID: UUID?
     ) {
-        guard !values.isEmpty else { return }
         var changed = false
-        for ext in extractors where ext.isEnabled {
-            let key = ext.targetVariableName.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let val = values[key] else { continue }
-            switch ext.scope {
-            case .environment:
-                if let envID = environmentID, let idx = apiEnvironments.firstIndex(where: { $0.id == envID }) {
-                    apiEnvironments[idx].setVariable(key: key, value: val)
+
+        if !result.environmentUpdates.isEmpty || !result.environmentUnsets.isEmpty {
+            var targetEnvID = environmentID
+            // If user ran `pm.environment.set(...)` before creating any environment, create a Default Environment automatically
+            if targetEnvID == nil && apiEnvironments.isEmpty && !result.environmentUpdates.isEmpty {
+                let created = APIEnvironment(name: "Default Environment")
+                apiEnvironments.append(created)
+                apiActiveEnvironmentID = created.id
+                targetEnvID = created.id
+                changed = true
+            }
+            if let envID = targetEnvID, let idx = apiEnvironments.firstIndex(where: { $0.id == envID }) {
+                for (k, v) in result.environmentUpdates {
+                    apiEnvironments[idx].setVariable(key: k, value: v)
                     changed = true
                 }
-            case .collection:
-                if let idx = apiCollections.firstIndex(where: { $0.id == collectionID }) {
-                    apiCollections[idx].setVariable(key: key, value: val)
+                for k in result.environmentUnsets {
+                    apiEnvironments[idx].unsetVariable(key: k)
                     changed = true
                 }
+            } else if !result.environmentUpdates.isEmpty {
+                showBanner("Script set \(result.environmentUpdates.count) env var(s) — select or pin an environment to persist them.")
             }
         }
+
+        if !result.collectionUpdates.isEmpty || !result.collectionUnsets.isEmpty,
+           let idx = apiCollections.firstIndex(where: { $0.id == collectionID }) {
+            for (k, v) in result.collectionUpdates {
+                apiCollections[idx].setVariable(key: k, value: v)
+                changed = true
+            }
+            for k in result.collectionUnsets {
+                apiCollections[idx].unsetVariable(key: k)
+                changed = true
+            }
+        }
+
         if changed {
             saveAPIStudio()
         }

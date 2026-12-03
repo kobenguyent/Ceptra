@@ -29,27 +29,124 @@ public enum APIRequestRunner {
         request: APIRequestItem,
         effectiveAuth: APIAuthConfig,
         variables: [String: String],
+        collectionVariables: [String: String]? = nil,
+        environmentVariables: [String: String]? = nil,
         folderPath: String = "",
-        inheritedPostResponseScripts: [String] = [],
+        inheritedPreRequestScripts: [APIScriptUnit] = [],
+        inheritedPostResponseScripts: [APIScriptUnit] = [],
         options: APIRunOptions = APIRunOptions()
     ) async -> APIExecutionResult {
         let startedAt = Date()
 
-        // 1. Resolve URL & enabled query params
-        let resolvedBase = APIVariableResolver.resolve(request.url.trimmingCharacters(in: .whitespacesAndNewlines), variables: variables)
+        // 0. Run Pre-request Scripts (Collection -> Folder -> Subfolder -> Request) via JavaScriptCore
+        var envVars = environmentVariables ?? variables
+        var colVars = collectionVariables ?? [:]
+        var localVars: [String: String] = [:]
+        if environmentVariables != nil || collectionVariables != nil {
+            for (k, v) in variables where envVars[k] == nil && colVars[k] == nil {
+                localVars[k] = v
+            }
+        }
+
+        func currentMergedVariables() -> [String: String] {
+            var merged = colVars
+            for (k, v) in envVars { merged[k] = v }
+            for (k, v) in localVars { merged[k] = v }
+            return merged
+        }
+
+        var activeVars = currentMergedVariables()
+        var preScriptLogs: [APIScriptLogEntry] = []
+        var preScriptAssertions: [APIAssertionResult] = []
+        var accumulatedEnvUpdates: [String: String] = [:]
+        var accumulatedEnvUnsets: Set<String> = []
+        var accumulatedColUpdates: [String: String] = [:]
+        var accumulatedColUnsets: Set<String> = []
+
+        // Build initial headers visible to `pm.request.headers`
+        var initialHeaders: [String: String] = [:]
+        for h in request.headers where h.isEnabled {
+            let k = APIVariableResolver.resolve(h.key, variables: activeVars).trimmingCharacters(in: .whitespaces)
+            guard !k.isEmpty else { continue }
+            initialHeaders[k] = APIVariableResolver.resolve(h.value, variables: activeVars)
+        }
+
+        var preScripts = inheritedPreRequestScripts
+        if !request.preRequestScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            preScripts.append(APIScriptUnit(sourceLabel: "Request: \(request.name) (Pre-request)", code: request.preRequestScript))
+        }
+
+        var workingURLTemplate = request.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        var scriptMutatedHeaders: [String: String]? = nil
+
+        if !preScripts.isEmpty {
+            let preBodyRaw: String = {
+                switch request.body.mode {
+                case .json, .raw: return request.body.rawText
+                case .graphql: return request.body.graphqlQuery
+                default: return ""
+                }
+            }()
+            let preCtx = APIScriptExecutionContext(
+                phase: .preRequest,
+                requestID: request.id,
+                requestName: request.name,
+                method: request.method.rawValue,
+                url: APIVariableResolver.resolve(workingURLTemplate, variables: activeVars),
+                headers: initialHeaders,
+                bodyMode: request.body.mode.rawValue,
+                rawBody: APIVariableResolver.resolve(preBodyRaw, variables: activeVars),
+                authType: effectiveAuth.kind.rawValue,
+                environmentVariables: envVars,
+                collectionVariables: colVars,
+                localVariables: localVars
+            )
+            let preOutcome = await APIScriptRuntime.run(scripts: preScripts, context: preCtx)
+            envVars = preOutcome.environmentVariables
+            colVars = preOutcome.collectionVariables
+            localVars = preOutcome.localVariables
+            activeVars = currentMergedVariables()
+            preScriptLogs.append(contentsOf: preOutcome.logs)
+            preScriptAssertions.append(contentsOf: preOutcome.assertions)
+            for (k, v) in preOutcome.environmentUpdates {
+                accumulatedEnvUpdates[k] = v
+                accumulatedEnvUnsets.remove(k)
+            }
+            for k in preOutcome.environmentUnsets {
+                accumulatedEnvUpdates.removeValue(forKey: k)
+                accumulatedEnvUnsets.insert(k)
+            }
+            for (k, v) in preOutcome.collectionUpdates {
+                accumulatedColUpdates[k] = v
+                accumulatedColUnsets.remove(k)
+            }
+            for k in preOutcome.collectionUnsets {
+                accumulatedColUpdates.removeValue(forKey: k)
+                accumulatedColUnsets.insert(k)
+            }
+            if let updatedURL = preOutcome.mutatedURL, !updatedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                workingURLTemplate = updatedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if preOutcome.mutatedHeaders != initialHeaders {
+                scriptMutatedHeaders = preOutcome.mutatedHeaders
+            }
+        }
+
+        // 1. Resolve URL & enabled query params using post-pre-request variables
+        let resolvedBase = APIVariableResolver.resolve(workingURLTemplate, variables: activeVars)
         var resolvedParams: [APIKeyValueItem] = request.queryParams
             .filter { $0.isEnabled && !$0.key.trimmingCharacters(in: .whitespaces).isEmpty }
             .map { item in
                 APIKeyValueItem(
-                    key: APIVariableResolver.resolve(item.key, variables: variables),
-                    value: APIVariableResolver.resolve(item.value, variables: variables)
+                    key: APIVariableResolver.resolve(item.key, variables: activeVars),
+                    value: APIVariableResolver.resolve(item.value, variables: activeVars)
                 )
             }
 
         // Apply API key in query if configured
         if effectiveAuth.kind == .apiKey && effectiveAuth.apiKeyIn == .query {
-            let k = APIVariableResolver.resolve(effectiveAuth.apiKeyName, variables: variables).trimmingCharacters(in: .whitespaces)
-            let v = APIVariableResolver.resolve(effectiveAuth.apiKeyValue, variables: variables)
+            let k = APIVariableResolver.resolve(effectiveAuth.apiKeyName, variables: activeVars).trimmingCharacters(in: .whitespaces)
+            let v = APIVariableResolver.resolve(effectiveAuth.apiKeyValue, variables: activeVars)
             if !k.isEmpty {
                 resolvedParams.append(APIKeyValueItem(key: k, value: v))
             }
@@ -63,34 +160,51 @@ public enum APIRequestRunner {
                 folderPath: folderPath,
                 method: request.method,
                 resolvedURL: resolvedURLString,
+                assertionResults: preScriptAssertions,
+                extractedVariables: accumulatedEnvUpdates.merging(accumulatedColUpdates) { envVal, _ in envVal },
+                environmentUpdates: accumulatedEnvUpdates,
+                environmentUnsets: Array(accumulatedEnvUnsets),
+                collectionUpdates: accumulatedColUpdates,
+                collectionUnsets: Array(accumulatedColUnsets),
+                scriptLogs: preScriptLogs,
                 errorMessage: "Invalid HTTP/HTTPS URL: \"\(resolvedURLString)\". Check your URL or active environment variables.",
                 startedAt: startedAt,
                 finishedAt: Date()
             )
         }
 
-        // 2. Build headers + Auth
+        // 2. Build headers + Auth (respecting pre-request variable updates and `pm.request.headers` mutations)
         var headers: [String: String] = [:]
-        for h in request.headers where h.isEnabled {
-            let k = APIVariableResolver.resolve(h.key, variables: variables).trimmingCharacters(in: .whitespaces)
-            guard !k.isEmpty else { continue }
-            headers[k] = APIVariableResolver.resolve(h.value, variables: variables)
+        if let mutated = scriptMutatedHeaders {
+            for (rawK, rawV) in mutated {
+                let k = APIVariableResolver.resolve(rawK, variables: activeVars).trimmingCharacters(in: .whitespaces)
+                guard !k.isEmpty else { continue }
+                headers[k] = APIVariableResolver.resolve(rawV, variables: activeVars)
+            }
+        } else {
+            for h in request.headers where h.isEnabled {
+                let k = APIVariableResolver.resolve(h.key, variables: activeVars).trimmingCharacters(in: .whitespaces)
+                guard !k.isEmpty else { continue }
+                headers[k] = APIVariableResolver.resolve(h.value, variables: activeVars)
+            }
         }
         switch effectiveAuth.kind {
         case .bearer:
-            let token = APIVariableResolver.resolve(effectiveAuth.bearerToken, variables: variables)
-            if !token.isEmpty {
+            let token = APIVariableResolver.resolve(effectiveAuth.bearerToken, variables: activeVars)
+            if !token.isEmpty && !headers.keys.contains(where: { $0.lowercased() == "authorization" }) {
                 headers["Authorization"] = "Bearer \(token)"
             }
         case .basic:
-            let user = APIVariableResolver.resolve(effectiveAuth.basicUsername, variables: variables)
-            let pass = APIVariableResolver.resolve(effectiveAuth.basicPassword, variables: variables)
+            let user = APIVariableResolver.resolve(effectiveAuth.basicUsername, variables: activeVars)
+            let pass = APIVariableResolver.resolve(effectiveAuth.basicPassword, variables: activeVars)
             let encoded = Data("\(user):\(pass)".utf8).base64EncodedString()
-            headers["Authorization"] = "Basic \(encoded)"
+            if !headers.keys.contains(where: { $0.lowercased() == "authorization" }) {
+                headers["Authorization"] = "Basic \(encoded)"
+            }
         case .apiKey where effectiveAuth.apiKeyIn == .header:
-            let name = APIVariableResolver.resolve(effectiveAuth.apiKeyName, variables: variables).trimmingCharacters(in: .whitespaces)
-            let val = APIVariableResolver.resolve(effectiveAuth.apiKeyValue, variables: variables)
-            if !name.isEmpty {
+            let name = APIVariableResolver.resolve(effectiveAuth.apiKeyName, variables: activeVars).trimmingCharacters(in: .whitespaces)
+            let val = APIVariableResolver.resolve(effectiveAuth.apiKeyValue, variables: activeVars)
+            if !name.isEmpty && !headers.keys.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
                 headers[name] = val
             }
         default:
@@ -107,14 +221,14 @@ public enum APIRequestRunner {
             case .none:
                 break
             case .json:
-                let resolved = APIVariableResolver.resolve(request.body.rawText, variables: variables)
+                let resolved = APIVariableResolver.resolve(request.body.rawText, variables: activeVars)
                 urlRequest.httpBody = Data(resolved.utf8)
                 sentBodyPreview = resolved
                 if !headers.keys.contains(where: { $0.lowercased() == "content-type" }) {
                     headers["Content-Type"] = "application/json"
                 }
             case .raw:
-                let resolved = APIVariableResolver.resolve(request.body.rawText, variables: variables)
+                let resolved = APIVariableResolver.resolve(request.body.rawText, variables: activeVars)
                 urlRequest.httpBody = Data(resolved.utf8)
                 sentBodyPreview = resolved
                 if !headers.keys.contains(where: { $0.lowercased() == "content-type" }) {
@@ -124,8 +238,8 @@ public enum APIRequestRunner {
                 let pairs = request.body.formItems
                     .filter { $0.isEnabled && !$0.key.trimmingCharacters(in: .whitespaces).isEmpty }
                     .map { item -> String in
-                        let k = formEncode(APIVariableResolver.resolve(item.key, variables: variables))
-                        let v = formEncode(APIVariableResolver.resolve(item.value, variables: variables))
+                        let k = formEncode(APIVariableResolver.resolve(item.key, variables: activeVars))
+                        let v = formEncode(APIVariableResolver.resolve(item.value, variables: activeVars))
                         return "\(k)=\(v)"
                     }
                 let encoded = pairs.joined(separator: "&")
@@ -139,10 +253,10 @@ public enum APIRequestRunner {
                 var data = Data()
                 var previewParts: [String] = []
                 for item in request.body.formItems where item.isEnabled && !item.key.trimmingCharacters(in: .whitespaces).isEmpty {
-                    let k = APIVariableResolver.resolve(item.key, variables: variables)
+                    let k = APIVariableResolver.resolve(item.key, variables: activeVars)
                     data.append(Data("--\(boundary)\r\n".utf8))
                     if let filePath = item.filePath, !filePath.isEmpty {
-                        let resolvedPath = APIVariableResolver.resolve(filePath, variables: variables)
+                        let resolvedPath = APIVariableResolver.resolve(filePath, variables: activeVars)
                         let fileURL = URL(fileURLWithPath: resolvedPath)
                         let fileName = fileURL.lastPathComponent
                         let fileBytes = (try? Data(contentsOf: fileURL)) ?? Data()
@@ -152,7 +266,7 @@ public enum APIRequestRunner {
                         data.append(Data("\r\n".utf8))
                         previewParts.append("\(k)=@\(fileName) (\(fileBytes.count) bytes)")
                     } else {
-                        let v = APIVariableResolver.resolve(item.value, variables: variables)
+                        let v = APIVariableResolver.resolve(item.value, variables: activeVars)
                         data.append(Data("Content-Disposition: form-data; name=\"\(k)\"\r\n\r\n".utf8))
                         data.append(Data("\(v)\r\n".utf8))
                         previewParts.append("\(k)=\(v)")
@@ -163,8 +277,8 @@ public enum APIRequestRunner {
                 sentBodyPreview = previewParts.joined(separator: "\n")
                 headers["Content-Type"] = "multipart/form-data; boundary=\(boundary)"
             case .graphql:
-                let query = APIVariableResolver.resolve(request.body.graphqlQuery, variables: variables)
-                let varsRaw = APIVariableResolver.resolve(request.body.graphqlVariables, variables: variables).trimmingCharacters(in: .whitespacesAndNewlines)
+                let query = APIVariableResolver.resolve(request.body.graphqlQuery, variables: activeVars)
+                let varsRaw = APIVariableResolver.resolve(request.body.graphqlVariables, variables: activeVars).trimmingCharacters(in: .whitespacesAndNewlines)
                 var gqlObj: [String: Any] = ["query": query]
                 if !varsRaw.isEmpty, let vd = varsRaw.data(using: .utf8),
                    let parsedVars = try? JSONSerialization.jsonObject(with: vd) {
@@ -210,6 +324,12 @@ public enum APIRequestRunner {
                     requestHeaders: headers,
                     requestBody: sentBodyPreview,
                     durationMs: elapsedMs,
+                    assertionResults: preScriptAssertions,
+                    environmentUpdates: accumulatedEnvUpdates,
+                    environmentUnsets: Array(accumulatedEnvUnsets),
+                    collectionUpdates: accumulatedColUpdates,
+                    collectionUnsets: Array(accumulatedColUnsets),
+                    scriptLogs: preScriptLogs,
                     errorMessage: "Received non-HTTP response.",
                     startedAt: startedAt,
                     finishedAt: finishedAt
@@ -226,6 +346,7 @@ public enum APIRequestRunner {
             let cookies = parseCookies(from: http, url: url)
             let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
             let isBinary = isLikelyBinary(contentType: contentType, data: data)
+            let statusText = HTTPURLResponse.localizedString(forStatusCode: http.statusCode).capitalized
 
             let bodyText: String
             let prettyText: String
@@ -240,32 +361,100 @@ public enum APIRequestRunner {
                 prettyText = prettyPrintIfJSON(decoded) + suffix
             }
 
-            var effectiveAssertions = request.assertions
-            var effectiveExtractors = request.extractors
-            for script in inheritedPostResponseScripts where !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let (inheritedRules, inheritedExts) = APIFormatCodec.parsePostmanTestScriptHints(script)
-                for r in inheritedRules where !effectiveAssertions.contains(where: { $0.target == r.target && $0.property == r.property && $0.op == r.op && $0.expectedValue == r.expectedValue }) {
-                    effectiveAssertions.append(r)
+            // 5. Run Post-response / Test Scripts (Collection -> Folder -> Subfolder -> Request) via JavaScriptCore
+            var postScripts = inheritedPostResponseScripts
+            if !request.postResponseScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                postScripts.append(APIScriptUnit(sourceLabel: "Request: \(request.name) (Post-response)", code: request.postResponseScript))
+            }
+
+            var scriptAssertions = preScriptAssertions
+            var allScriptLogs = preScriptLogs
+
+            if !postScripts.isEmpty {
+                let responseSnapshot = APIScriptResponseSnapshot(
+                    statusCode: http.statusCode,
+                    statusText: statusText,
+                    headers: responseHeaders,
+                    cookies: cookies,
+                    body: bodyText,
+                    responseTimeMs: elapsedMs,
+                    responseSizeBytes: data.count
+                )
+                let postCtx = APIScriptExecutionContext(
+                    phase: .postResponse,
+                    requestID: request.id,
+                    requestName: request.name,
+                    method: request.method.rawValue,
+                    url: http.url?.absoluteString ?? resolvedURLString,
+                    headers: headers,
+                    bodyMode: request.body.mode.rawValue,
+                    rawBody: sentBodyPreview ?? "",
+                    authType: effectiveAuth.kind.rawValue,
+                    environmentVariables: envVars,
+                    collectionVariables: colVars,
+                    localVariables: localVars,
+                    response: responseSnapshot
+                )
+                let postOutcome = await APIScriptRuntime.run(scripts: postScripts, context: postCtx)
+                envVars = postOutcome.environmentVariables
+                colVars = postOutcome.collectionVariables
+                localVars = postOutcome.localVariables
+                activeVars = currentMergedVariables()
+                allScriptLogs.append(contentsOf: postOutcome.logs)
+                scriptAssertions.append(contentsOf: postOutcome.assertions)
+                for (k, v) in postOutcome.environmentUpdates {
+                    accumulatedEnvUpdates[k] = v
+                    accumulatedEnvUnsets.remove(k)
                 }
-                for e in inheritedExts where !effectiveExtractors.contains(where: { $0.targetVariableName == e.targetVariableName && $0.expression == e.expression }) {
-                    effectiveExtractors.append(e)
+                for k in postOutcome.environmentUnsets {
+                    accumulatedEnvUpdates.removeValue(forKey: k)
+                    accumulatedEnvUnsets.insert(k)
+                }
+                for (k, v) in postOutcome.collectionUpdates {
+                    accumulatedColUpdates[k] = v
+                    accumulatedColUnsets.remove(k)
+                }
+                for k in postOutcome.collectionUnsets {
+                    accumulatedColUpdates.removeValue(forKey: k)
+                    accumulatedColUnsets.insert(k)
                 }
             }
 
             let timings = collector.buildTimings(fallbackTotalMs: elapsedMs)
-            let assertionResults = evaluateAssertions(
-                rules: effectiveAssertions,
+
+            // Combine declarative Assertions + live `pm.test(...)` results (avoiding duplicates on imported Postman requests)
+            let declarativeAssertions = evaluateAssertions(
+                rules: request.assertions,
                 statusCode: http.statusCode,
                 durationMs: elapsedMs,
                 headers: responseHeaders,
                 body: bodyText,
-                variables: variables
+                variables: activeVars
             )
-            let extracted = extractVariables(
-                extractors: effectiveExtractors,
+            let scriptTitles = Set(scriptAssertions.map { $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+            var combinedAssertions: [APIAssertionResult] = declarativeAssertions.filter { decl in
+                !scriptTitles.contains(decl.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+            }
+            combinedAssertions.append(contentsOf: scriptAssertions)
+
+            // Combine declarative Extractors + script variable mutations
+            var extracted = extractVariables(
+                extractors: request.extractors,
                 headers: responseHeaders,
                 body: bodyText
             )
+            for ext in request.extractors where ext.isEnabled {
+                let key = ext.targetVariableName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let val = extracted[key], !key.isEmpty else { continue }
+                switch ext.scope {
+                case .environment:
+                    if accumulatedEnvUpdates[key] == nil { accumulatedEnvUpdates[key] = val }
+                case .collection:
+                    if accumulatedColUpdates[key] == nil { accumulatedColUpdates[key] = val }
+                }
+            }
+            for (k, v) in accumulatedColUpdates { extracted[k] = v }
+            for (k, v) in accumulatedEnvUpdates { extracted[k] = v }
 
             return APIExecutionResult(
                 requestID: request.id,
@@ -276,7 +465,7 @@ public enum APIRequestRunner {
                 requestHeaders: headers,
                 requestBody: sentBodyPreview,
                 statusCode: http.statusCode,
-                statusText: HTTPURLResponse.localizedString(forStatusCode: http.statusCode).capitalized,
+                statusText: statusText,
                 responseHeaders: responseHeaders,
                 cookies: cookies,
                 responseBody: bodyText,
@@ -285,8 +474,13 @@ public enum APIRequestRunner {
                 isBinaryResponse: isBinary,
                 durationMs: elapsedMs,
                 timings: timings,
-                assertionResults: assertionResults,
+                assertionResults: combinedAssertions,
                 extractedVariables: extracted,
+                environmentUpdates: accumulatedEnvUpdates,
+                environmentUnsets: Array(accumulatedEnvUnsets),
+                collectionUpdates: accumulatedColUpdates,
+                collectionUnsets: Array(accumulatedColUnsets),
+                scriptLogs: allScriptLogs,
                 startedAt: startedAt,
                 finishedAt: finishedAt
             )
@@ -302,6 +496,13 @@ public enum APIRequestRunner {
                 requestHeaders: headers,
                 requestBody: sentBodyPreview,
                 durationMs: elapsedMs,
+                assertionResults: preScriptAssertions,
+                extractedVariables: accumulatedEnvUpdates.merging(accumulatedColUpdates) { envVal, _ in envVal },
+                environmentUpdates: accumulatedEnvUpdates,
+                environmentUnsets: Array(accumulatedEnvUnsets),
+                collectionUpdates: accumulatedColUpdates,
+                collectionUnsets: Array(accumulatedColUnsets),
+                scriptLogs: preScriptLogs,
                 errorMessage: error.localizedDescription,
                 startedAt: startedAt,
                 finishedAt: finishedAt
@@ -310,7 +511,7 @@ public enum APIRequestRunner {
     }
 
     /// Runs every request in a collection (or a specific folder) sequentially, propagating extracted
-    /// variables from each response into subsequent requests.
+    /// and scripted (`pm.environment.set` / `pm.collectionVariables.set`) variables into subsequent requests.
     public static func runCollection(
         _ collection: APICollection,
         folderID: UUID? = nil,
@@ -327,7 +528,17 @@ public enum APIRequestRunner {
             entries = collection.flattenedRequests()
         }
 
-        var runtimeVars = APIVariableResolver.mergedVariables(collection: collection, environment: environment)
+        var colVars: [String: String] = [:]
+        for item in collection.variables where item.isEnabled && !item.key.trimmingCharacters(in: .whitespaces).isEmpty {
+            colVars[item.key] = item.value
+        }
+        var envVars: [String: String] = [:]
+        if let environment {
+            for item in environment.variables where item.isEnabled && !item.key.trimmingCharacters(in: .whitespaces).isEmpty {
+                envVars[item.key] = item.effectiveValue
+            }
+        }
+
         var envUpdates: [String: String] = [:]
         var colUpdates: [String: String] = [:]
         var results: [APIExecutionResult] = []
@@ -335,33 +546,37 @@ public enum APIRequestRunner {
 
         for (idx, entry) in entries.enumerated() {
             if Task.isCancelled { break }
-            let ancestorScripts = collection.ancestorScripts(forRequestID: entry.request.id)
+            let mergedNow = colVars.merging(envVars) { _, envVal in envVal }
+            let ancestorScripts = collection.ancestorScriptUnits(forRequestID: entry.request.id)
             let result = await execute(
                 request: entry.request,
                 effectiveAuth: entry.effectiveAuth,
-                variables: runtimeVars,
+                variables: mergedNow,
+                collectionVariables: colVars,
+                environmentVariables: envVars,
                 folderPath: entry.folderPath,
+                inheritedPreRequestScripts: ancestorScripts.preScripts,
                 inheritedPostResponseScripts: ancestorScripts.postScripts,
                 options: options
             )
             results.append(result)
 
-            // Propagate extracted variables for subsequent requests (from request + inherited collection/folder scripts)
-            var allExtractors = entry.request.extractors
-            for script in ancestorScripts.postScripts {
-                let (_, inheritedExts) = APIFormatCodec.parsePostmanTestScriptHints(script)
-                for e in inheritedExts where !allExtractors.contains(where: { $0.targetVariableName == e.targetVariableName && $0.expression == e.expression }) {
-                    allExtractors.append(e)
-                }
+            // Propagate variable updates & unsets from both scripts (`pm.*`) and declarative extractors
+            for (k, v) in result.environmentUpdates {
+                envVars[k] = v
+                envUpdates[k] = v
             }
-            for extractor in allExtractors where extractor.isEnabled && !extractor.targetVariableName.isEmpty {
-                if let val = result.extractedVariables[extractor.targetVariableName] {
-                    runtimeVars[extractor.targetVariableName] = val
-                    switch extractor.scope {
-                    case .environment: envUpdates[extractor.targetVariableName] = val
-                    case .collection: colUpdates[extractor.targetVariableName] = val
-                    }
-                }
+            for k in result.environmentUnsets {
+                envVars.removeValue(forKey: k)
+                envUpdates.removeValue(forKey: k)
+            }
+            for (k, v) in result.collectionUpdates {
+                colVars[k] = v
+                colUpdates[k] = v
+            }
+            for k in result.collectionUnsets {
+                colVars.removeValue(forKey: k)
+                colUpdates.removeValue(forKey: k)
             }
 
             onProgress?(idx + 1, total, result)

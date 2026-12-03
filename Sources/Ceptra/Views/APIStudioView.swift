@@ -48,6 +48,7 @@ struct APIStudioView: View {
         case headers = "Headers"
         case cookies = "Cookies"
         case assertions = "Assertions"
+        case console = "Console"
         case code = "Code"
         case history = "History"
         var id: String { rawValue }
@@ -2122,6 +2123,8 @@ struct APIStudioView: View {
         case .assertions:
             let pass = res.assertionResults.filter(\.passed).count
             return res.assertionResults.isEmpty ? "Assertions" : "Assertions (\(pass)/\(res.assertionResults.count))"
+        case .console:
+            return res.scriptLogs.isEmpty ? "Console" : "Console (\(res.scriptLogs.count))"
         case .history:
             return "History (\(appState.apiExecutionHistory.count))"
         default:
@@ -2440,7 +2443,7 @@ struct APIStudioView: View {
 
                 case .assertions:
                     if res.assertionResults.isEmpty {
-                        emptyResponseHint("Add rules in the Assertions tab to validate status, latency, headers, or JSONPath fields.")
+                        emptyResponseHint("Add rules in the Assertions tab or write pm.test(...) / pm.expect(...) in Scripts to validate status, latency, headers, or JSON fields.")
                     } else {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 6) {
@@ -2456,6 +2459,7 @@ struct APIStudioView: View {
                                                 Text(msg)
                                                     .font(.system(size: 11, design: .monospaced))
                                                     .foregroundStyle(CeptraTheme.failure)
+                                                    .textSelection(.enabled)
                                             } else if let actual = a.actual {
                                                 Text("Actual: \(actual)")
                                                     .font(.system(size: 11, design: .monospaced))
@@ -2470,6 +2474,110 @@ struct APIStudioView: View {
                                 }
                             }
                             .padding(10)
+                        }
+                    }
+
+                case .console:
+                    if res.scriptLogs.isEmpty && res.environmentUpdates.isEmpty && res.collectionUpdates.isEmpty {
+                        emptyResponseHint("Use console.log(...), pm.environment.set(...), or pm.test(...) in Pre-request / Post-response scripts to inspect live script output here.")
+                    } else {
+                        VStack(spacing: 0) {
+                            HStack(spacing: 8) {
+                                Text("Script Console")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(CeptraTheme.textSecondary)
+                                if res.scriptLogs.contains(where: { $0.level == .error }) {
+                                    Text("Has Errors")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(CeptraTheme.failure)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(CeptraTheme.failure.opacity(0.14), in: Capsule())
+                                }
+                                Spacer()
+                                if !res.scriptLogs.isEmpty {
+                                    Button("Copy Logs") {
+                                        let joined = res.scriptLogs.map { "[\($0.level.rawValue.uppercased())] [\($0.source)] \($0.message)" }.joined(separator: "\n")
+                                        appState.copyTextToPasteboard(joined, label: "script console logs")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .overlay(alignment: .bottom) {
+                                Rectangle().fill(CeptraTheme.border).frame(height: 1)
+                            }
+
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 5) {
+                                    if !res.environmentUpdates.isEmpty || !res.collectionUpdates.isEmpty {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: "bolt.fill")
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(CeptraTheme.accent)
+                                            Text("Variables updated:")
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .foregroundStyle(CeptraTheme.textSecondary)
+                                            ForEach(res.environmentUpdates.keys.sorted(), id: \.self) { k in
+                                                Text("env.\(k)=\(res.environmentUpdates[k] ?? "")")
+                                                    .font(.system(size: 10.5, design: .monospaced))
+                                                    .foregroundStyle(CeptraTheme.success)
+                                                    .lineLimit(1)
+                                            }
+                                            ForEach(res.collectionUpdates.keys.sorted(), id: \.self) { k in
+                                                Text("col.\(k)=\(res.collectionUpdates[k] ?? "")")
+                                                    .font(.system(size: 10.5, design: .monospaced))
+                                                    .foregroundStyle(CeptraTheme.cyan)
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer()
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(CeptraTheme.panelBG, in: RoundedRectangle(cornerRadius: 6))
+                                    }
+
+                                    ForEach(res.scriptLogs) { entry in
+                                        let levelColor: Color = {
+                                            switch entry.level {
+                                            case .error: return CeptraTheme.failure
+                                            case .warn: return CeptraTheme.warning
+                                            case .info: return CeptraTheme.cyan
+                                            case .log: return CeptraTheme.textSecondary
+                                            }
+                                        }()
+                                        HStack(alignment: .top, spacing: 8) {
+                                            Text(entry.level.rawValue.uppercased())
+                                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                                .foregroundStyle(levelColor)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1.5)
+                                                .background(levelColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+                                                .frame(width: 46, alignment: .center)
+
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(entry.source)
+                                                    .font(.system(size: 10, weight: .medium))
+                                                    .foregroundStyle(CeptraTheme.textMuted)
+                                                Text(entry.message)
+                                                    .font(.system(size: 11.5, design: .monospaced))
+                                                    .foregroundStyle(entry.level == .error ? CeptraTheme.failure : CeptraTheme.textPrimary)
+                                                    .textSelection(.enabled)
+                                            }
+                                            Spacer()
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            entry.level == .error ? CeptraTheme.failure.opacity(0.08) : CeptraTheme.panelBG,
+                                            in: RoundedRectangle(cornerRadius: 6)
+                                        )
+                                    }
+                                }
+                                .padding(10)
+                            }
                         }
                     }
 
