@@ -560,7 +560,7 @@ struct APICollectionEditorView: View {
                         fontSize: 12,
                         highlightTemplates: true
                     )
-                    .frame(minHeight: 110)
+                    .frame(height: 150)
                 }
             }
             .padding(14)
@@ -885,7 +885,7 @@ struct APIFolderEditorView: View {
                                 fontSize: 12,
                                 highlightTemplates: true
                             )
-                            .frame(minHeight: 110)
+                            .frame(height: 150)
                         }
                     }
                     .padding(14)

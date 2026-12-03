@@ -23,6 +23,7 @@ struct APISyntaxCodeEditor: View {
                 highlightTemplates: highlightTemplates,
                 isDark: colorScheme == .dark
             )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if text.isEmpty && !placeholder.isEmpty {
                 Text(placeholder)
@@ -50,6 +51,28 @@ private final class APISyntaxNSTextView: NSTextView {
     }
 }
 
+private final class APISyntaxScrollView: NSScrollView {
+    var onLayoutBoundsChanged: (() -> Void)?
+    private var lastClipSize: NSSize = .zero
+
+    override func layout() {
+        super.layout()
+        let clipSize = contentView.bounds.size
+        if abs(clipSize.width - lastClipSize.width) > 0.5 || abs(clipSize.height - lastClipSize.height) > 0.5 {
+            lastClipSize = clipSize
+            onLayoutBoundsChanged?()
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.onLayoutBoundsChanged?()
+        }
+    }
+}
+
 private struct APISyntaxTextViewRepresentable: NSViewRepresentable {
     @Binding var text: String
     let language: APICodeLanguage
@@ -63,9 +86,10 @@ private struct APISyntaxTextViewRepresentable: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scrollView = NSScrollView()
+        let scrollView = APISyntaxScrollView()
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
+        scrollView.scrollerStyle = .overlay
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
@@ -74,17 +98,19 @@ private struct APISyntaxTextViewRepresentable: NSViewRepresentable {
         let layoutManager = NSLayoutManager()
         textStorage.addLayoutManager(layoutManager)
 
-        let textContainer = NSTextContainer(size: NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        let textContainer = NSTextContainer(size: NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude))
         textContainer.widthTracksTextView = true
         layoutManager.addTextContainer(textContainer)
 
-        let textView = APISyntaxNSTextView(frame: .zero, textContainer: textContainer)
+        let textView = APISyntaxNSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200), textContainer: textContainer)
         textView.delegate = context.coordinator
         textView.isEditable = isEditable
         textView.isSelectable = true
         textView.isRichText = false
         textView.importsGraphics = false
         textView.allowsUndo = true
+        textView.usesFindBar = true
+        textView.isIncrementalSearchingEnabled = true
         textView.drawsBackground = false
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
@@ -94,12 +120,20 @@ private struct APISyntaxTextViewRepresentable: NSViewRepresentable {
         textView.isGrammarCheckingEnabled = false
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.autoresizingMask = [.width]
         textView.textContainerInset = NSSize(width: 8, height: 8)
         textView.tabWidth = (language == .python) ? 4 : 2
 
         scrollView.documentView = textView
+        context.coordinator.scrollView = scrollView
         context.coordinator.textView = textView
+
+        let coordinator = context.coordinator
+        scrollView.onLayoutBoundsChanged = { [weak coordinator] in
+            coordinator?.relayoutDocument()
+        }
 
         context.coordinator.applyTextAndHighlight(
             text,
@@ -141,6 +175,7 @@ private struct APISyntaxTextViewRepresentable: NSViewRepresentable {
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: APISyntaxTextViewRepresentable
+        weak var scrollView: NSScrollView?
         weak var textView: APISyntaxNSTextView?
         private var isUpdating = false
         var lastLanguage: APICodeLanguage?
@@ -169,6 +204,38 @@ private struct APISyntaxTextViewRepresentable: NSViewRepresentable {
                 highlightTemplates: parent.highlightTemplates,
                 isDark: parent.isDark
             )
+            relayoutDocument()
+        }
+
+        func relayoutDocument() {
+            guard let scrollView,
+                  let textView,
+                  let layoutManager = textView.layoutManager,
+                  let textContainer = textView.textContainer else { return }
+
+            let clipSize = scrollView.contentView.bounds.size
+            guard clipSize.width > 1 else { return }
+
+            let insets = textView.textContainerInset
+            let containerWidth = max(40, clipSize.width - insets.width * 2)
+            if abs(textContainer.containerSize.width - containerWidth) > 0.5 ||
+                textContainer.containerSize.height < CGFloat.greatestFiniteMagnitude / 2 {
+                textContainer.containerSize = NSSize(width: containerWidth, height: CGFloat.greatestFiniteMagnitude)
+            }
+
+            layoutManager.ensureLayout(for: textContainer)
+            let usedRect = layoutManager.usedRect(for: textContainer)
+            let extraRect = layoutManager.extraLineFragmentRect
+            let contentHeight = max(usedRect.maxY, extraRect.maxY)
+            let targetHeight = max(clipSize.height, ceil(contentHeight + insets.height * 2 + 12))
+
+            textView.minSize = NSSize(width: clipSize.width, height: clipSize.height)
+            textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+
+            if abs(textView.frame.width - clipSize.width) > 0.5 || abs(textView.frame.height - targetHeight) > 0.5 {
+                textView.setFrameSize(NSSize(width: clipSize.width, height: targetHeight))
+            }
+            scrollView.reflectScrolledClipView(scrollView.contentView)
         }
 
         func applyTextAndHighlight(
@@ -183,8 +250,10 @@ private struct APISyntaxTextViewRepresentable: NSViewRepresentable {
             isUpdating = true
             defer { isUpdating = false }
 
+            let didReplaceText = textView.string != newText
+            let wasFocused = textView.window?.firstResponder === textView
             let savedSelection = textView.selectedRanges
-            if textView.string != newText {
+            if didReplaceText {
                 textView.string = newText
             }
             applyHighlightingOnly(
@@ -194,7 +263,9 @@ private struct APISyntaxTextViewRepresentable: NSViewRepresentable {
                 highlightTemplates: highlightTemplates,
                 isDark: isDark
             )
-            if !force && textView.window?.firstResponder === textView {
+            relayoutDocument()
+
+            if !force && wasFocused {
                 let maxLen = (textView.string as NSString).length
                 let clamped = savedSelection.map { val -> NSValue in
                     let r = val.rangeValue
@@ -205,6 +276,9 @@ private struct APISyntaxTextViewRepresentable: NSViewRepresentable {
                 if !clamped.isEmpty {
                     textView.selectedRanges = clamped
                 }
+            } else if didReplaceText && !wasFocused, let scrollView {
+                scrollView.contentView.scroll(to: .zero)
+                scrollView.reflectScrolledClipView(scrollView.contentView)
             }
 
             lastLanguage = language
