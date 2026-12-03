@@ -58,6 +58,7 @@ public struct APIScriptExecutionContext: Sendable {
     public let environmentVariables: [String: String]
     public let collectionVariables: [String: String]
     public let localVariables: [String: String]
+    public let iterationData: [String: String]
     public let response: APIScriptResponseSnapshot?
 
     public init(
@@ -73,6 +74,7 @@ public struct APIScriptExecutionContext: Sendable {
         environmentVariables: [String: String],
         collectionVariables: [String: String],
         localVariables: [String: String] = [:],
+        iterationData: [String: String] = [:],
         response: APIScriptResponseSnapshot? = nil
     ) {
         self.phase = phase
@@ -87,6 +89,7 @@ public struct APIScriptExecutionContext: Sendable {
         self.environmentVariables = environmentVariables
         self.collectionVariables = collectionVariables
         self.localVariables = localVariables
+        self.iterationData = iterationData
         self.response = response
     }
 }
@@ -404,7 +407,8 @@ public enum APIScriptRuntime {
             "authType": input.authType,
             "env": input.environmentVariables,
             "col": input.collectionVariables,
-            "local": input.localVariables
+            "local": input.localVariables,
+            "iterationData": input.iterationData
         ]
         if let resp = input.response {
             obj["response"] = [
@@ -513,6 +517,7 @@ public enum APIScriptRuntime {
   const envMap = Object.assign({}, init.env || {});
   const colMap = Object.assign({}, init.col || {});
   const localMap = Object.assign({}, init.local || {});
+  const iterDataMap = Object.assign({}, init.iterationData || {});
   const envUpdates = {};
   const envUnsets = new Set();
   const colUpdates = {};
@@ -550,12 +555,16 @@ public enum APIScriptRuntime {
   };
 
   function mergedAllVars() {
-    return Object.assign({}, colMap, envMap, localMap);
+    return Object.assign({}, colMap, envMap, iterDataMap, localMap);
   }
 
   function replaceInTemplate(template) {
     if (template === undefined || template === null) return '';
     return __ceptraResolveTemplate(String(template), JSON.stringify(mergedAllVars()));
+  }
+
+  function mapToValuesArray(map) {
+    return Object.keys(map).map(function(k) { return { key: k, value: map[k], enabled: true }; });
   }
 
   // Variable scopes
@@ -578,6 +587,8 @@ public enum APIScriptRuntime {
       Object.keys(envMap).forEach(function(k) { environmentScope.unset(k); });
     },
     toObject: function() { return Object.assign({}, envMap); },
+    toJSON: function() { return Object.assign({}, envMap); },
+    get values() { return mapToValuesArray(envMap); },
     replaceIn: replaceInTemplate
   };
 
@@ -600,12 +611,32 @@ public enum APIScriptRuntime {
       Object.keys(colMap).forEach(function(k) { collectionScope.unset(k); });
     },
     toObject: function() { return Object.assign({}, colMap); },
+    toJSON: function() { return Object.assign({}, colMap); },
+    get values() { return mapToValuesArray(colMap); },
+    replaceIn: replaceInTemplate
+  };
+
+  const iterationDataScope = {
+    get: function(key) { return Object.prototype.hasOwnProperty.call(iterDataMap, key) ? iterDataMap[key] : undefined; },
+    set: function(key, val) {
+      if (!key) return;
+      iterDataMap[key] = toVarString(val);
+    },
+    unset: function(key) { delete iterDataMap[key]; },
+    has: function(key) { return Object.prototype.hasOwnProperty.call(iterDataMap, key); },
+    clear: function() {
+      Object.keys(iterDataMap).forEach(function(k) { delete iterDataMap[k]; });
+    },
+    toObject: function() { return Object.assign({}, iterDataMap); },
+    toJSON: function() { return Object.assign({}, iterDataMap); },
+    get values() { return mapToValuesArray(iterDataMap); },
     replaceIn: replaceInTemplate
   };
 
   const variablesScope = {
     get: function(key) {
       if (Object.prototype.hasOwnProperty.call(localMap, key)) return localMap[key];
+      if (Object.prototype.hasOwnProperty.call(iterDataMap, key)) return iterDataMap[key];
       if (Object.prototype.hasOwnProperty.call(envMap, key)) return envMap[key];
       if (Object.prototype.hasOwnProperty.call(colMap, key)) return colMap[key];
       if (typeof key === 'string' && key.startsWith('$')) {
@@ -621,10 +652,13 @@ public enum APIScriptRuntime {
     unset: function(key) { delete localMap[key]; },
     has: function(key) {
       return Object.prototype.hasOwnProperty.call(localMap, key)
+        || Object.prototype.hasOwnProperty.call(iterDataMap, key)
         || Object.prototype.hasOwnProperty.call(envMap, key)
         || Object.prototype.hasOwnProperty.call(colMap, key);
     },
     toObject: mergedAllVars,
+    toJSON: mergedAllVars,
+    get values() { return mapToValuesArray(mergedAllVars()); },
     replaceIn: replaceInTemplate
   };
 
@@ -683,26 +717,126 @@ public enum APIScriptRuntime {
   let currentRequestURL = String(init.url || '');
   let requestURLChanged = false;
 
+  function parseQueryPairs(urlStr) {
+    const idx = urlStr.indexOf('?');
+    if (idx === -1) return [];
+    const qs = urlStr.slice(idx + 1).split('#')[0];
+    if (!qs) return [];
+    return qs.split('&').filter(Boolean).map(function(pair) {
+      const eq = pair.indexOf('=');
+      if (eq === -1) return { key: decodeURIComponent(pair), value: '' };
+      return {
+        key: decodeURIComponent(pair.slice(0, eq).replace(/\+/g, ' ')),
+        value: decodeURIComponent(pair.slice(eq + 1).replace(/\+/g, ' '))
+      };
+    });
+  }
+
+  function writeQueryPairs(pairs) {
+    const hashParts = currentRequestURL.split('#');
+    const base = hashParts[0].split('?')[0];
+    const hash = hashParts.length > 1 ? '#' + hashParts.slice(1).join('#') : '';
+    const qs = pairs
+      .filter(function(p) { return p && p.key; })
+      .map(function(p) { return encodeURIComponent(p.key) + '=' + encodeURIComponent(p.value || ''); })
+      .join('&');
+    currentRequestURL = base + (qs ? '?' + qs : '') + hash;
+    requestURLChanged = true;
+  }
+
   function makeURLObject(rawStr) {
+    const protoMatch = currentRequestURL.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
+    const hostPortMatch = currentRequestURL.match(/^https?:\/\/([^\/?#]+)/i);
+    const hostPort = hostPortMatch ? hostPortMatch[1] : '';
+    const hostParts = hostPort.split(':');
+    const hostName = hostParts[0] || '';
+    const portStr = hostParts.length > 1 ? hostParts[1] : undefined;
+    const pathMatch = currentRequestURL.match(/^https?:\/\/[^\/?#]+([^?#]*)/i);
+    const pathStr = pathMatch ? (pathMatch[1] || '/') : currentRequestURL.split('?')[0];
+
+    const queryAPI = {
+      all: function() { return parseQueryPairs(currentRequestURL); },
+      get: function(key) {
+        const found = parseQueryPairs(currentRequestURL).find(function(p) { return p.key === key; });
+        return found ? found.value : undefined;
+      },
+      has: function(key) {
+        return parseQueryPairs(currentRequestURL).some(function(p) { return p.key === key; });
+      },
+      add: function(keyOrObj, value) {
+        const pairs = parseQueryPairs(currentRequestURL);
+        if (typeof keyOrObj === 'object' && keyOrObj !== null) {
+          if (keyOrObj.key) pairs.push({ key: String(keyOrObj.key), value: toVarString(keyOrObj.value) });
+        } else if (typeof keyOrObj === 'string') {
+          pairs.push({ key: keyOrObj, value: toVarString(value) });
+        }
+        writeQueryPairs(pairs);
+      },
+      upsert: function(keyOrObj, value) {
+        const k = (typeof keyOrObj === 'object' && keyOrObj !== null) ? String(keyOrObj.key || '') : String(keyOrObj || '');
+        const v = (typeof keyOrObj === 'object' && keyOrObj !== null) ? toVarString(keyOrObj.value) : toVarString(value);
+        if (!k) return;
+        const pairs = parseQueryPairs(currentRequestURL);
+        const idx = pairs.findIndex(function(p) { return p.key === k; });
+        if (idx >= 0) pairs[idx].value = v;
+        else pairs.push({ key: k, value: v });
+        writeQueryPairs(pairs);
+      },
+      remove: function(key) {
+        const pairs = parseQueryPairs(currentRequestURL).filter(function(p) { return p.key !== key; });
+        writeQueryPairs(pairs);
+      },
+      each: function(fn) { if (typeof fn === 'function') parseQueryPairs(currentRequestURL).forEach(fn); },
+      toObject: function() {
+        const o = {};
+        parseQueryPairs(currentRequestURL).forEach(function(p) { o[p.key] = p.value; });
+        return o;
+      }
+    };
+
     const obj = {
       raw: rawStr,
+      protocol: protoMatch ? protoMatch[1] : undefined,
+      host: hostName ? hostName.split('.') : [],
+      port: portStr,
+      path: pathStr.split('/').filter(Boolean),
+      query: queryAPI,
+      variables: { get: function() { return undefined; }, has: function() { return false; }, all: function() { return []; }, toObject: function() { return {}; } },
       toString: function() { return currentRequestURL; },
       valueOf: function() { return currentRequestURL; },
       update: function(nextUrl) {
         currentRequestURL = String(nextUrl || '');
         requestURLChanged = true;
       },
-      getHost: function() {
-        const m = currentRequestURL.match(/^https?:\/\/([^\/:?#]+)/i);
-        return m ? m[1] : '';
+      getHost: function() { return hostName; },
+      getPath: function() { return pathStr; },
+      getPathWithQuery: function() {
+        const qs = obj.getQueryString();
+        return qs ? (pathStr + '?' + qs) : pathStr;
       },
-      getPath: function() {
-        const m = currentRequestURL.match(/^https?:\/\/[^\/?#]+([^?#]*)/i);
-        return m ? (m[1] || '/') : currentRequestURL;
+      getRemote: function(forcePort) {
+        return portStr ? (hostName + ':' + portStr) : (forcePort ? hostName + (obj.protocol === 'https' ? ':443' : ':80') : hostName);
       },
       getQueryString: function() {
         const idx = currentRequestURL.indexOf('?');
         return idx === -1 ? '' : currentRequestURL.slice(idx + 1).split('#')[0];
+      },
+      addQueryParams: function(params) {
+        if (typeof params === 'string') {
+          params.split('&').filter(Boolean).forEach(function(pair) {
+            const eq = pair.indexOf('=');
+            queryAPI.add(eq === -1 ? pair : pair.slice(0, eq), eq === -1 ? '' : pair.slice(eq + 1));
+          });
+        } else if (Array.isArray(params)) {
+          params.forEach(function(p) { queryAPI.add(p); });
+        } else if (params && typeof params === 'object') {
+          if (params.key !== undefined) queryAPI.add(params);
+          else Object.keys(params).forEach(function(k) { queryAPI.add(k, params[k]); });
+        }
+      },
+      removeQueryParams: function(params) {
+        const list = Array.isArray(params) ? params : [params];
+        list.forEach(function(k) { queryAPI.remove(String(k)); });
       }
     };
     return obj;
@@ -818,10 +952,21 @@ public enum APIScriptRuntime {
       __isCeptraResponse: true,
       code: Number(snap.code || 0),
       status: String(snap.status || ''),
+      reason: function() { return String(snap.status || ''); },
       responseTime: Number(snap.responseTime || 0),
       responseSize: Number(snap.responseSize || 0),
+      size: function() {
+        const bodyBytes = Number(snap.responseSize || 0);
+        const headerBytes = rawHeaders.reduce(function(acc, h) { return acc + String(h.key || '').length + String(h.value || '').length + 4; }, 0);
+        return { body: bodyBytes, header: headerBytes, total: bodyBytes + headerBytes };
+      },
       text: function() { return String(snap.body || ''); },
       json: function() { return parseJSONOnce(); },
+      jsonp: function() {
+        const txt = String(snap.body || '').trim();
+        const m = txt.match(/^[a-zA-Z0-9_$.]+\(([\s\S]*)\);?$/);
+        return JSON.parse(m ? m[1] : txt);
+      },
       headers: {
         get: function(name) {
           const lower = String(name || '').toLowerCase();
@@ -1328,40 +1473,275 @@ public enum APIScriptRuntime {
   };
   global.CryptoJS = CryptoJS;
 
+  // Lightweight Node `Buffer` shim (UTF-8 / Base64 / Hex)
+  function CeptraBuffer(str) {
+    this._str = String(str || '');
+    this.length = this._str.length;
+  }
+  CeptraBuffer.prototype.toString = function(enc) {
+    const e = String(enc || 'utf8').toLowerCase();
+    if (e === 'base64' || e === 'base64url') {
+      const b64 = btoa(this._str);
+      return e === 'base64url' ? b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') : b64;
+    }
+    if (e === 'hex') {
+      let out = '';
+      for (let i = 0; i < this._str.length; i++) {
+        out += this._str.charCodeAt(i).toString(16).padStart(2, '0');
+      }
+      return out;
+    }
+    return this._str;
+  };
+  const BufferShim = {
+    from: function(input, enc) {
+      const e = String(enc || 'utf8').toLowerCase();
+      if (e === 'base64' || e === 'base64url') {
+        const norm = String(input || '').replace(/-/g, '+').replace(/_/g, '/');
+        return new CeptraBuffer(atob(norm));
+      }
+      if (e === 'hex') {
+        const hex = String(input || '').replace(/\s+/g, '');
+        let out = '';
+        for (let i = 0; i < hex.length; i += 2) {
+          out += String.fromCharCode(parseInt(hex.slice(i, i + 2), 16));
+        }
+        return new CeptraBuffer(out);
+      }
+      return new CeptraBuffer(input);
+    },
+    isBuffer: function(v) { return v instanceof CeptraBuffer; }
+  };
+  global.Buffer = BufferShim;
+
+  // Lightweight Lodash (`_`) utility shim for real-world Postman scripts
+  const lodashShim = {
+    isEmpty: function(v) {
+      if (v === null || v === undefined) return true;
+      if (typeof v === 'string' || Array.isArray(v)) return v.length === 0;
+      if (typeof v === 'object') return Object.keys(v).length === 0;
+      return true;
+    },
+    isNil: function(v) { return v === null || v === undefined; },
+    isNull: function(v) { return v === null; },
+    isUndefined: function(v) { return v === undefined; },
+    isArray: Array.isArray,
+    isString: function(v) { return typeof v === 'string'; },
+    isNumber: function(v) { return typeof v === 'number' && !Number.isNaN(v); },
+    isBoolean: function(v) { return typeof v === 'boolean'; },
+    isObject: function(v) { return v !== null && (typeof v === 'object' || typeof v === 'function'); },
+    isFunction: function(v) { return typeof v === 'function'; },
+    isEqual: deepEqual,
+    get: function(obj, path, defaultVal) {
+      const res = getNestedProperty(obj, Array.isArray(path) ? path.join('.') : path);
+      return res.exists && res.value !== undefined ? res.value : defaultVal;
+    },
+    has: function(obj, path) { return getNestedProperty(obj, Array.isArray(path) ? path.join('.') : path).exists; },
+    set: function(obj, path, val) {
+      if (!obj || typeof obj !== 'object') return obj;
+      const parts = (Array.isArray(path) ? path : String(path).replace(/\[(\d+)\]/g, '.$1').split('.')).filter(Boolean);
+      let cur = obj;
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+        cur = cur[parts[i]];
+      }
+      if (parts.length > 0) cur[parts[parts.length - 1]] = val;
+      return obj;
+    },
+    keys: function(o) { return o ? Object.keys(o) : []; },
+    values: function(o) { return o ? Object.values(o) : []; },
+    cloneDeep: function(v) { try { return JSON.parse(JSON.stringify(v)); } catch (_) { return v; } },
+    merge: function(target) {
+      const out = target || {};
+      for (let i = 1; i < arguments.length; i++) {
+        const src = arguments[i];
+        if (src && typeof src === 'object') Object.assign(out, src);
+      }
+      return out;
+    },
+    pick: function(obj, keys) {
+      const list = Array.isArray(keys) ? keys : Array.prototype.slice.call(arguments, 1);
+      const out = {};
+      if (obj) list.forEach(function(k) { if (Object.prototype.hasOwnProperty.call(obj, k)) out[k] = obj[k]; });
+      return out;
+    },
+    omit: function(obj, keys) {
+      const list = Array.isArray(keys) ? keys : Array.prototype.slice.call(arguments, 1);
+      const out = Object.assign({}, obj || {});
+      list.forEach(function(k) { delete out[k]; });
+      return out;
+    },
+    uniq: function(arr) { return Array.isArray(arr) ? Array.from(new Set(arr)) : []; },
+    flatten: function(arr) { return Array.isArray(arr) ? arr.reduce(function(a, b) { return a.concat(b); }, []) : []; },
+    map: function(col, fn) {
+      const iter = typeof fn === 'string' ? function(x) { return x && x[fn]; } : fn;
+      return Array.isArray(col) ? col.map(iter) : Object.values(col || {}).map(iter);
+    },
+    filter: function(col, fn) {
+      const iter = typeof fn === 'function' ? fn : function(x) { return deepEqual(lodashShim.pick(x, Object.keys(fn || {})), fn); };
+      return Array.isArray(col) ? col.filter(iter) : Object.values(col || {}).filter(iter);
+    },
+    find: function(col, fn) {
+      const iter = typeof fn === 'function' ? fn : function(x) { return deepEqual(lodashShim.pick(x, Object.keys(fn || {})), fn); };
+      return Array.isArray(col) ? col.find(iter) : Object.values(col || {}).find(iter);
+    },
+    forEach: function(col, fn) {
+      if (Array.isArray(col)) col.forEach(fn);
+      else if (col && typeof col === 'object') Object.keys(col).forEach(function(k) { fn(col[k], k, col); });
+    },
+    each: function(col, fn) { return lodashShim.forEach(col, fn); },
+    includes: function(col, val) {
+      if (typeof col === 'string') return col.indexOf(String(val)) !== -1;
+      if (Array.isArray(col)) return col.indexOf(val) !== -1;
+      return col ? Object.values(col).indexOf(val) !== -1 : false;
+    },
+    random: function(lo, hi) {
+      const min = hi === undefined ? 0 : lo;
+      const max = hi === undefined ? (lo === undefined ? 1 : lo) : hi;
+      return Math.floor(Math.random() * (max - min + 1)) + min;
+    },
+    sample: function(arr) { return (Array.isArray(arr) && arr.length) ? arr[Math.floor(Math.random() * arr.length)] : undefined; },
+    trim: function(s) { return String(s || '').trim(); },
+    startsWith: function(s, p) { return String(s || '').startsWith(String(p || '')); },
+    endsWith: function(s, p) { return String(s || '').endsWith(String(p || '')); }
+  };
+  global._ = lodashShim;
+
+  // Lightweight `moment` shim for Postman timestamp/date scripts
+  function makeMoment(input, isUTC) {
+    const d = input instanceof Date ? new Date(input.getTime())
+      : (typeof input === 'number' || typeof input === 'string') ? new Date(input) : new Date();
+    function pad(n, len) { return String(n).padStart(len || 2, '0'); }
+    const api = {
+      utc: function() { return makeMoment(d, true); },
+      valueOf: function() { return d.getTime(); },
+      unix: function() { return Math.floor(d.getTime() / 1000); },
+      toISOString: function() { return d.toISOString(); },
+      toDate: function() { return new Date(d.getTime()); },
+      add: function(amount, unit) {
+        const u = String(unit || 'ms').toLowerCase();
+        const msMap = { ms: 1, millisecond: 1, milliseconds: 1, s: 1000, second: 1000, seconds: 1000, m: 60000, minute: 60000, minutes: 60000, h: 3600000, hour: 3600000, hours: 3600000, d: 86400000, day: 86400000, days: 86400000, w: 604800000, week: 604800000, weeks: 604800000 };
+        if (msMap[u]) d.setTime(d.getTime() + Number(amount) * msMap[u]);
+        else if (u === 'month' || u === 'months' || u === 'M') d.setMonth(d.getMonth() + Number(amount));
+        else if (u === 'year' || u === 'years' || u === 'y') d.setFullYear(d.getFullYear() + Number(amount));
+        return api;
+      },
+      subtract: function(amount, unit) { return api.add(-Number(amount), unit); },
+      format: function(fmt) {
+        if (!fmt) return d.toISOString();
+        const Y = isUTC ? d.getUTCFullYear() : d.getFullYear();
+        const M = (isUTC ? d.getUTCMonth() : d.getMonth()) + 1;
+        const D = isUTC ? d.getUTCDate() : d.getDate();
+        const H = isUTC ? d.getUTCHours() : d.getHours();
+        const m = isUTC ? d.getUTCMinutes() : d.getMinutes();
+        const s = isUTC ? d.getUTCSeconds() : d.getSeconds();
+        const ms = isUTC ? d.getUTCMilliseconds() : d.getMilliseconds();
+        return String(fmt)
+          .replace(/YYYY/g, pad(Y, 4)).replace(/YY/g, pad(Y % 100, 2))
+          .replace(/MM/g, pad(M, 2)).replace(/DD/g, pad(D, 2))
+          .replace(/HH/g, pad(H, 2)).replace(/mm/g, pad(m, 2))
+          .replace(/ss/g, pad(s, 2)).replace(/SSS/g, pad(ms, 3));
+      }
+    };
+    return api;
+  }
+  const momentFn = function(input) { return makeMoment(input, false); };
+  momentFn.utc = function(input) { return makeMoment(input, true); };
+
+  const querystringShim = {
+    parse: function(str) {
+      const out = {};
+      String(str || '').replace(/^\?/, '').split('&').filter(Boolean).forEach(function(pair) {
+        const eq = pair.indexOf('=');
+        const k = decodeURIComponent(eq === -1 ? pair : pair.slice(0, eq));
+        const v = decodeURIComponent(eq === -1 ? '' : pair.slice(eq + 1));
+        out[k] = v;
+      });
+      return out;
+    },
+    stringify: function(obj) {
+      if (!obj || typeof obj !== 'object') return '';
+      return Object.keys(obj).map(function(k) { return encodeURIComponent(k) + '=' + encodeURIComponent(toVarString(obj[k])); }).join('&');
+    }
+  };
+
   global.require = function(moduleName) {
     const name = String(moduleName || '').toLowerCase();
     if (name === 'crypto-js') return CryptoJS;
     if (name === 'uuid') return { v4: function() { return __ceptraUUID(); } };
     if (name === 'chai') return { expect: function(v, m) { return createExpect(v, m); } };
-    throw new Error('Module "' + moduleName + '" is not available in the sandbox. Built-in modules: crypto-js, uuid, chai.');
+    if (name === 'lodash' || name === '_') return lodashShim;
+    if (name === 'moment') return momentFn;
+    if (name === 'buffer') return { Buffer: BufferShim };
+    if (name === 'querystring') return querystringShim;
+    if (name === 'url') return { parse: function(u) { return makeURLObject(String(u || '')); } };
+    throw new Error('Module "' + moduleName + '" is not available in the sandbox. Built-in modules: crypto-js, lodash, moment, uuid, chai, buffer, querystring, url.');
   };
 
   const pmResponse = buildResponseObject(init.response);
 
+  // `pm.cookies` (response cookies + lightweight jar shim)
+  const jarStore = {};
+  const pmCookies = {
+    has: function(name) { return pmResponse ? pmResponse.cookies.has(name) : Object.prototype.hasOwnProperty.call(jarStore, name); },
+    get: function(name) { return pmResponse && pmResponse.cookies.has(name) ? pmResponse.cookies.get(name) : jarStore[name]; },
+    getAll: function(name) {
+      if (!pmResponse) return [];
+      return pmResponse.cookies.all().filter(function(c) { return !name || c.name === name; });
+    },
+    toObject: function() { return pmResponse ? pmResponse.cookies.toObject() : Object.assign({}, jarStore); },
+    jar: function() {
+      return {
+        get: function(url, name, cb) { const v = pmCookies.get(name); if (typeof cb === 'function') cb(null, v); return v; },
+        getAll: function(url, cb) { const all = pmCookies.getAll(); if (typeof cb === 'function') cb(null, all); return all; },
+        set: function(url, name, value, cb) { jarStore[name] = toVarString(value); if (typeof cb === 'function') cb(null, jarStore[name]); },
+        unset: function(url, name, cb) { delete jarStore[name]; if (typeof cb === 'function') cb(null); },
+        clear: function(url, cb) { Object.keys(jarStore).forEach(function(k) { delete jarStore[k]; }); if (typeof cb === 'function') cb(null); }
+      };
+    }
+  };
+
   global.pm = {
     info: {
       eventName: String(init.phase || 'test'),
+      iteration: 0,
+      iterationCount: 1,
       requestName: String(init.requestName || ''),
       requestId: String(init.requestID || '')
     },
     environment: environmentScope,
     collectionVariables: collectionScope,
     globals: environmentScope,
+    iterationData: iterationDataScope,
     variables: variablesScope,
+    cookies: pmCookies,
+    vault: {
+      get: function(key) { return Promise.resolve(environmentScope.get(key)); },
+      set: function(key, val) { environmentScope.set(key, val); return Promise.resolve(); },
+      unset: function(key) { environmentScope.unset(key); return Promise.resolve(); }
+    },
+    visualizer: {
+      set: function() { __ceptraLog('info', 'pm.visualizer.set() captured (visual templates are not rendered inline).'); },
+      clear: function() {}
+    },
     request: pmRequest,
     response: pmResponse,
     test: pmTest,
     expect: function(actual, message) { return createExpect(actual, message); },
     sendRequest: pmSendRequest,
     execution: {
+      location: [String(init.requestName || '')],
       setNextRequest: function(name) {
         hasNextRequestOverride = true;
         nextRequestOverride = (name === null || name === undefined) ? null : String(name);
+      },
+      skipRequest: function() {
+        __ceptraLog('info', 'pm.execution.skipRequest() called.');
       }
     }
   };
 
-  // Legacy Postman script globals (`postman.*`, `tests[...]`, `responseBody`, `responseCode`, `environment`)
+  // Legacy Postman script globals (`postman.*`, `tests[...]`, `data`, `iteration`, `responseBody`, `responseCode`, `environment`)
   global.postman = {
     setEnvironmentVariable: function(k, v) { environmentScope.set(k, v); },
     getEnvironmentVariable: function(k) { return environmentScope.get(k); },
@@ -1373,7 +1753,11 @@ public enum APIScriptRuntime {
   };
   global.environment = envMap;
   global.globals = envMap;
+  global.data = iterDataMap;
+  global.iteration = 0;
   global.tests = {};
+  global.setTimeout = function(fn) { if (typeof fn === 'function') { try { fn(); } catch (_) {} } return 0; };
+  global.clearTimeout = function() {};
 
   if (pmResponse) {
     global.responseBody = pmResponse.text();

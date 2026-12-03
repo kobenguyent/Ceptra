@@ -854,6 +854,55 @@ final class APIStudioTests: XCTestCase {
         )
         XCTAssertTrue(broken.logs.contains(where: { $0.level == .error && $0.message.contains("nonExistentSymbol") }))
         XCTAssertTrue(broken.assertions.contains(where: { !$0.passed && $0.title.contains("Broken Script") }))
+
+        // Extended Postman sandbox namespaces: pm.iterationData, pm.cookies, pm.request.url.query, Buffer, lodash, moment, querystring, pm.visualizer
+        let extendedScript = #"""
+        const _ = require('lodash');
+        const moment = require('moment');
+        const qs = require('querystring');
+
+        const missingIter = pm.iterationData.get('nonexistent');
+        const presentIter = pm.iterationData.get('rowKey');
+        pm.request.url.query.upsert({ key: 'page', value: '2' });
+        pm.visualizer.set('<div>{{name}}</div>', { name: 'Ada' });
+
+        pm.test('Extended Postman namespaces work cleanly', () => {
+          pm.expect(missingIter).to.be.undefined;
+          pm.expect(presentIter).to.equal('rowVal');
+          pm.expect(pm.variables.get('rowKey')).to.equal('rowVal');
+          pm.expect(pm.info.iteration).to.equal(0);
+          pm.expect(pm.cookies.get('session')).to.equal('xyz');
+          pm.expect(pm.response.reason()).to.equal('OK');
+          pm.expect(pm.response.size().body).to.equal(69);
+          pm.expect(Buffer.from('hello', 'utf8').toString('base64')).to.equal('aGVsbG8=');
+          pm.expect(_.get({ a: { b: 7 } }, 'a.b')).to.equal(7);
+          pm.expect(moment('2026-06-15T00:00:00Z').utc().format('YYYY-MM-DD')).to.equal('2026-06-15');
+          pm.expect(qs.stringify({ a: '1', b: 'two' })).to.equal('a=1&b=two');
+        });
+        """#
+
+        let extCtx = APIScriptExecutionContext(
+            phase: .postResponse,
+            requestID: reqID,
+            requestName: "Extended Sandbox",
+            method: "GET",
+            url: "https://api.example.com/items?limit=10",
+            headers: [:],
+            bodyMode: "none",
+            rawBody: "",
+            authType: "none",
+            environmentVariables: [:],
+            collectionVariables: [:],
+            iterationData: ["rowKey": "rowVal"],
+            response: respSnap
+        )
+        let extOut = await APIScriptRuntime.run(
+            scripts: [APIScriptUnit(sourceLabel: "Extended", code: extendedScript)],
+            context: extCtx
+        )
+        XCTAssertEqual(extOut.assertions.count, 1)
+        XCTAssertTrue(extOut.assertions[0].passed, "Extended assertions failed: \(extOut.assertions[0].message ?? "")")
+        XCTAssertEqual(extOut.mutatedURL, "https://api.example.com/items?limit=10&page=2")
     }
 
     func testLiveLocalhostPreRequestAndPostResponsePMScriptsWithSendRequestAndChaining() async throws {
