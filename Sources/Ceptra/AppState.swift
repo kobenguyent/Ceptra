@@ -256,6 +256,7 @@ final class AppState: ObservableObject {
     @Published var apiExecutionHistory: [APIExecutionResult] = []
     @Published var isAPIRunning: Bool = false
     @Published var apiRunOptions: APIRunOptions = APIRunOptions()
+    @Published var pendingAPIImportPlan: APIImportPlan? = nil
     var apiHasLoadedStudio: Bool = false
 
     @Published var bannerMessage: String? = nil

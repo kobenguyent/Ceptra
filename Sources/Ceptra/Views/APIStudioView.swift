@@ -125,6 +125,15 @@ struct APIStudioView: View {
             APIImportCurlSheet()
                 .environmentObject(appState)
         }
+        .sheet(item: $appState.pendingAPIImportPlan) { plan in
+            APIImportDuplicateResolutionSheet(plan: plan)
+                .environmentObject(appState)
+        }
+        .onChange(of: appState.pendingAPIImportPlan?.id) { _, newID in
+            if newID != nil && showingEnvironmentSheet {
+                showingEnvironmentSheet = false
+            }
+        }
         .sheet(item: $renameTarget) { target in
             VStack(alignment: .leading, spacing: 12) {
                 Text("Rename")
@@ -2837,7 +2846,10 @@ struct APIEnvironmentManagerSheet: View {
                     .font(.system(size: 13.5, weight: .semibold))
                 Spacer()
                 Button("Import Environment…") {
-                    appState.presentImportAPIFilePanel()
+                    dismiss()
+                    DispatchQueue.main.async {
+                        appState.presentImportAPIFilePanel()
+                    }
                 }
                 .controlSize(.small)
                 Button("Done") { dismiss() }

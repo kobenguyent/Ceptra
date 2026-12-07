@@ -143,7 +143,9 @@ public enum APIFormatCodec {
             }
         }
 
+        let parsedPostmanID = (info["_postman_id"] as? String).flatMap { UUID(uuidString: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
         let collection = APICollection(
+            id: parsedPostmanID ?? UUID(),
             name: name,
             description: desc,
             sourceFormat: .postmanV21,
@@ -454,7 +456,8 @@ public enum APIFormatCodec {
                 isSecret: isSecret
             )
         }
-        let env = APIEnvironment(name: name, sourceFormat: .postmanV21, variables: vars)
+        let parsedEnvID = (dict["id"] as? String).flatMap { UUID(uuidString: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let env = APIEnvironment(id: parsedEnvID ?? UUID(), name: name, sourceFormat: .postmanV21, variables: vars)
         return APIImportOutcome(detectedFormat: .postmanV21, environments: [env])
     }
 

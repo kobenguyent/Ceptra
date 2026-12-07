@@ -1240,4 +1240,159 @@ final class APIStudioTests: XCTestCase {
         XCTAssertNil(echoed["x-disabled"])
         XCTAssertNil(echoed["x-root-disabled"])
     }
+
+    // MARK: - 12. Duplicate Detection & Resolution on Collection & Environment Import
+
+    func testImportDuplicateDetectionAndResolutionForCollectionsAndEnvironments() throws {
+        let pinnedEnvID = UUID()
+        let existingEnv = APIEnvironment(
+            id: pinnedEnvID,
+            name: "Staging",
+            variables: [
+                APIEnvironmentVariable(key: "baseUrl", initialValue: "https://old-staging.example.com"),
+                APIEnvironmentVariable(key: "apiSecret", initialValue: "", currentValue: "top-secret-local", isSecret: true),
+                APIEnvironmentVariable(key: "localOnly", initialValue: "keep-me")
+            ]
+        )
+
+        let existingReq = APIRequestItem(name: "List Orders", method: .get, url: "{{baseUrl}}/orders")
+        let localOnlyReq = APIRequestItem(name: "Local Debug", method: .get, url: "{{baseUrl}}/debug")
+        let existingCol = APICollection(
+            name: "Payments API",
+            headers: [APIKeyValueItem(key: "X-Client", value: "v1")],
+            variables: [APIKeyValueItem(key: "tenant", value: "acme")],
+            pinnedEnvironmentID: pinnedEnvID,
+            requests: [existingReq, localOnlyReq]
+        )
+
+        // 1. Postman round-trip preserves collection `_postman_id` and env `id` -> detects duplicate even if renamed!
+        let pmColData = try APIFormatCodec.exportPostmanCollectionV21(existingCol)
+        let pmEnvData = try APIFormatCodec.exportPostmanEnvironment(existingEnv, redactSecrets: true)
+        var reimportedCol = try XCTUnwrap(APIFormatCodec.importData(pmColData, fileName: "payments.postman_collection.json").collections.first)
+        var reimportedEnv = try XCTUnwrap(APIFormatCodec.importData(pmEnvData, fileName: "staging.postman_environment.json").environments.first)
+        XCTAssertEqual(reimportedCol.id, existingCol.id)
+        XCTAssertEqual(reimportedEnv.id, existingEnv.id)
+
+        // Identical collection defaults to `.skip`
+        let identicalPlan = APIImportDuplicateDetector.buildPlan(
+            incomingCollections: [.init(item: reimportedCol, sourceFileName: "payments.postman_collection.json")],
+            incomingEnvironments: [],
+            existingCollections: [existingCol],
+            existingEnvironments: [existingEnv]
+        )
+        XCTAssertTrue(identicalPlan.hasConflicts)
+        XCTAssertEqual(identicalPlan.collectionConflicts.count, 1)
+        XCTAssertTrue(identicalPlan.collectionConflicts[0].reasons.contains(.sameID))
+        XCTAssertTrue(identicalPlan.collectionConflicts[0].diff.isIdentical)
+        XCTAssertEqual(identicalPlan.collectionConflicts[0].action, .skip)
+
+        // Rename incoming collection + add a new endpoint + update header -> still detected via sameID, defaults to `.merge`
+        reimportedCol.name = "Payments API v2"
+        reimportedCol.headers = [APIKeyValueItem(key: "X-Client", value: "v2"), APIKeyValueItem(key: "X-New", value: "1")]
+        reimportedCol.requests = [
+            APIRequestItem(name: "List Orders", method: .get, url: "{{baseUrl}}/v2/orders"),
+            APIRequestItem(name: "Create Order", method: .post, url: "{{baseUrl}}/v2/orders")
+        ]
+
+        // Update incoming environment (note `apiSecret` was redacted to "" on export!)
+        reimportedEnv.name = "Staging Renamed"
+        reimportedEnv.variables[0].initialValue = "https://new-staging.example.com"
+        reimportedEnv.variables[0].currentValue = "https://new-staging.example.com"
+        reimportedEnv.variables.append(APIEnvironmentVariable(key: "region", initialValue: "eu-west-1"))
+
+        // Also test duplicate within the same batch import + brand-new non-conflicting item
+        let batchFirst = APICollection(name: "Billing API", requests: [APIRequestItem(name: "Ping", method: .get, url: "https://billing.test/ping")])
+        let batchSecond = APICollection(name: "billing api", requests: [APIRequestItem(name: "Ping", method: .get, url: "https://billing.test/ping")])
+
+        // Also test endpoint-overlap detection with different ID & different name
+        let overlapCol = APICollection(
+            name: "Completely Different Name",
+            requests: [
+                APIRequestItem(name: "A", method: .get, url: "{{baseUrl}}/orders"),
+                APIRequestItem(name: "B", method: .get, url: "{{baseUrl}}/debug")
+            ]
+        )
+
+        var plan = APIImportDuplicateDetector.buildPlan(
+            incomingCollections: [
+                .init(item: reimportedCol, sourceFileName: "payments_v2.json"),
+                .init(item: batchFirst, sourceFileName: "billing_1.json"),
+                .init(item: batchSecond, sourceFileName: "billing_2.json"),
+                .init(item: overlapCol, sourceFileName: "overlap.json")
+            ],
+            incomingEnvironments: [
+                .init(item: reimportedEnv, sourceFileName: "staging_v2.json")
+            ],
+            existingCollections: [existingCol],
+            existingEnvironments: [existingEnv]
+        )
+
+        XCTAssertEqual(plan.newCollections.map(\.name), ["Billing API"])
+        XCTAssertEqual(plan.collectionConflicts.count, 3)
+        XCTAssertEqual(plan.collectionConflicts[0].action, .merge)
+        XCTAssertEqual(plan.collectionConflicts[0].diff.addedRequestCount, 1)
+        XCTAssertTrue(plan.collectionConflicts[1].reasons.contains(.duplicateInBatch))
+        XCTAssertTrue(plan.collectionConflicts[2].reasons.contains(where: { if case .sameEndpoints = $0 { return true }; return false }))
+
+        XCTAssertEqual(plan.environmentConflicts.count, 1)
+        XCTAssertTrue(plan.environmentConflicts[0].reasons.contains(.sameID))
+        XCTAssertEqual(plan.environmentConflicts[0].diff.preservedSecretKeys, ["apiSecret"])
+        XCTAssertEqual(plan.environmentConflicts[0].diff.addedKeys, ["region"])
+        XCTAssertEqual(plan.environmentConflicts[0].action, .merge)
+
+        // Apply: merge payments, skip batchSecond, keepBoth overlapCol, merge staging env
+        plan.collectionConflicts[1].action = .skip
+        plan.collectionConflicts[2].action = .keepBoth
+
+        let applied = APIImportDuplicateDetector.apply(
+            plan: plan,
+            toCollections: [existingCol],
+            environments: [existingEnv]
+        )
+
+        XCTAssertEqual(applied.summary.mergedCollections, 1)
+        XCTAssertEqual(applied.summary.addedCollections, 1)
+        XCTAssertEqual(applied.summary.skippedCollections, 1)
+        XCTAssertEqual(applied.summary.copiedCollections, 1)
+        XCTAssertEqual(applied.summary.mergedEnvironments, 1)
+
+        // Merged collection preserved pinnedEnvironmentID, localOnly request, existing request ID, updated endpoint & headers, added new endpoint
+        let mergedCol = try XCTUnwrap(applied.collections.first(where: { $0.id == existingCol.id }))
+        XCTAssertEqual(mergedCol.pinnedEnvironmentID, pinnedEnvID)
+        XCTAssertEqual(mergedCol.requests.count, 3)
+        XCTAssertEqual(mergedCol.requests.first(where: { $0.name == "List Orders" })?.id, existingReq.id)
+        XCTAssertEqual(mergedCol.requests.first(where: { $0.name == "List Orders" })?.url, "{{baseUrl}}/v2/orders")
+        XCTAssertNotNil(mergedCol.requests.first(where: { $0.name == "Local Debug" }))
+        XCTAssertNotNil(mergedCol.requests.first(where: { $0.name == "Create Order" }))
+        XCTAssertEqual(mergedCol.headers.first(where: { $0.key == "X-Client" })?.value, "v2")
+        XCTAssertEqual(mergedCol.headers.first(where: { $0.key == "X-New" })?.value, "1")
+
+        // KeepBoth copy has fresh unique UUID & unique name
+        let copiedCol = try XCTUnwrap(applied.collections.first(where: { $0.name.hasPrefix("Completely Different Name") }))
+        XCTAssertNotEqual(copiedCol.id, overlapCol.id)
+        XCTAssertEqual(copiedCol.name, "Completely Different Name (2)")
+
+        // Merged environment preserved ID, local-only key, AND local secret despite redacted blank incoming value!
+        let mergedEnv = try XCTUnwrap(applied.environments.first(where: { $0.id == pinnedEnvID }))
+        XCTAssertEqual(mergedEnv.variables.first(where: { $0.key == "baseUrl" })?.effectiveValue, "https://new-staging.example.com")
+        XCTAssertEqual(mergedEnv.variables.first(where: { $0.key == "apiSecret" })?.effectiveValue, "top-secret-local")
+        XCTAssertEqual(mergedEnv.variables.first(where: { $0.key == "localOnly" })?.effectiveValue, "keep-me")
+        XCTAssertEqual(mergedEnv.variables.first(where: { $0.key == "region" })?.effectiveValue, "eu-west-1")
+
+        // Test `.replace` preserves collection pinnedEnvironmentID & environment UUID
+        var replacePlan = APIImportDuplicateDetector.buildPlan(
+            incomingCollections: [.init(item: reimportedCol)],
+            incomingEnvironments: [.init(item: APIEnvironment(id: pinnedEnvID, name: "Staging Replaced", variables: [APIEnvironmentVariable(key: "onlyKey", initialValue: "1")]))],
+            existingCollections: [mergedCol],
+            existingEnvironments: [mergedEnv]
+        )
+        replacePlan.collectionConflicts[0].action = .replace
+        replacePlan.environmentConflicts[0].action = .replace
+        let replaced = APIImportDuplicateDetector.apply(plan: replacePlan, toCollections: [mergedCol], environments: [mergedEnv])
+        XCTAssertEqual(replaced.collections.first?.id, existingCol.id)
+        XCTAssertEqual(replaced.collections.first?.pinnedEnvironmentID, pinnedEnvID)
+        XCTAssertEqual(replaced.collections.first?.requests.count, 2)
+        XCTAssertEqual(replaced.environments.first?.id, pinnedEnvID)
+        XCTAssertEqual(replaced.environments.first?.variables.map(\.key), ["onlyKey"])
+    }
 }

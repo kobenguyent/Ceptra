@@ -654,49 +654,96 @@ extension AppState {
 
     func importAPIFiles(urls: [URL]) {
         ensureAPIStudioLoaded()
-        var importedCollections = 0
-        var importedEnvs = 0
-        var lastFormat: APISourceFormat?
+        var incomingCollections: [APIImportDuplicateDetector.IncomingItem<APICollection>] = []
+        var incomingEnvironments: [APIImportDuplicateDetector.IncomingItem<APIEnvironment>] = []
+        var detectedFormats: [APISourceFormat] = []
         var errors: [String] = []
 
         for url in urls {
             do {
                 let data = try Data(contentsOf: url)
                 let outcome = try APIFormatCodec.importData(data, fileName: url.lastPathComponent)
-                lastFormat = outcome.detectedFormat
+                if !detectedFormats.contains(outcome.detectedFormat) {
+                    detectedFormats.append(outcome.detectedFormat)
+                }
                 for col in outcome.collections {
-                    apiCollections.append(col)
-                    if let firstReqID = col.flattenedRequests().first?.request.id {
-                        selectAPIRequest(id: firstReqID, inCollection: col.id)
-                    } else {
-                        selectAPICollection(id: col.id)
-                    }
-                    importedCollections += 1
+                    incomingCollections.append(.init(item: col, sourceFileName: url.lastPathComponent))
                 }
                 for env in outcome.environments {
-                    apiEnvironments.append(env)
-                    if apiActiveEnvironmentID == nil || outcome.collections.isEmpty {
-                        apiActiveEnvironmentID = env.id
-                    }
-                    importedEnvs += 1
+                    incomingEnvironments.append(.init(item: env, sourceFileName: url.lastPathComponent))
                 }
             } catch {
                 errors.append("\(url.lastPathComponent): \(error.localizedDescription)")
             }
         }
 
-        if importedCollections > 0 || importedEnvs > 0 {
+        guard !incomingCollections.isEmpty || !incomingEnvironments.isEmpty else {
+            if !errors.isEmpty {
+                showBanner(errors.joined(separator: " · "), isError: true)
+            }
+            return
+        }
+
+        let plan = APIImportDuplicateDetector.buildPlan(
+            incomingCollections: incomingCollections,
+            incomingEnvironments: incomingEnvironments,
+            existingCollections: apiCollections,
+            existingEnvironments: apiEnvironments,
+            detectedFormats: detectedFormats,
+            errors: errors
+        )
+
+        if plan.hasConflicts {
+            isAPIStudioVisible = true
+            pendingAPIImportPlan = plan
+        } else {
+            applyAPIImportPlan(plan)
+        }
+    }
+
+    func applyAPIImportPlan(_ plan: APIImportPlan) {
+        let outcome = APIImportDuplicateDetector.apply(
+            plan: plan,
+            toCollections: apiCollections,
+            environments: apiEnvironments
+        )
+        apiCollections = outcome.collections
+        apiEnvironments = outcome.environments
+        pendingAPIImportPlan = nil
+
+        if let cid = outcome.summary.lastTouchedCollectionID,
+           let col = apiCollections.first(where: { $0.id == cid }) {
+            if let existingReqID = apiSelectedRequestID, col.request(withID: existingReqID) != nil {
+                selectAPIRequest(id: existingReqID, inCollection: col.id)
+            } else if let firstReqID = col.flattenedRequests().first?.request.id {
+                selectAPIRequest(id: firstReqID, inCollection: col.id)
+            } else {
+                selectAPICollection(id: col.id)
+            }
+        }
+
+        let hadCollectionsInPlan = !plan.newCollections.isEmpty || !plan.collectionConflicts.isEmpty
+        if let eid = outcome.summary.lastTouchedEnvironmentID,
+           (apiActiveEnvironmentID == nil || !hadCollectionsInPlan) {
+            apiActiveEnvironmentID = eid
+        }
+
+        if outcome.summary.totalMutatedCount > 0 {
             saveAPIStudio()
             isAPIStudioVisible = true
-            var parts: [String] = []
-            if importedCollections > 0 { parts.append("\(importedCollections) collection(s)") }
-            if importedEnvs > 0 { parts.append("\(importedEnvs) environment(s)") }
-            let fmtLabel = lastFormat.map { " (\($0.displayName))" } ?? ""
-            showBanner("Imported \(parts.joined(separator: " & "))\(fmtLabel)")
         }
-        if !errors.isEmpty {
-            showBanner(errors.joined(separator: " · "), isError: true)
+
+        let fmtLabel = plan.detectedFormats.last.map { " (\($0.displayName))" } ?? ""
+        if outcome.summary.totalMutatedCount > 0 || outcome.summary.totalSkippedCount > 0 {
+            showBanner(outcome.summary.bannerMessage(formatLabel: fmtLabel))
         }
+        if !plan.errors.isEmpty {
+            showBanner(plan.errors.joined(separator: " · "), isError: true)
+        }
+    }
+
+    func cancelPendingAPIImport() {
+        pendingAPIImportPlan = nil
     }
 
     func importAPICurl(_ rawCurl: String, targetCollectionID: UUID?) {
