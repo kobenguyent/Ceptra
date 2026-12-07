@@ -373,11 +373,30 @@ public struct APIRequestItem: Identifiable, Codable, Equatable, Hashable, Sendab
     }
 }
 
+/// Represents a header inherited from an ancestor collection or folder along the hierarchy
+/// (`Root Collection → Folder → Subfolder → Request`), including override attribution.
+public struct APIInheritedHeader: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let item: APIKeyValueItem
+    public let sourceName: String
+    public let overriddenBy: String?
+
+    public var isOverridden: Bool { overriddenBy != nil }
+
+    public init(item: APIKeyValueItem, sourceName: String, overriddenBy: String? = nil) {
+        self.id = "\(sourceName)::\(item.id.uuidString)"
+        self.item = item
+        self.sourceName = sourceName
+        self.overriddenBy = overriddenBy
+    }
+}
+
 public struct APIFolder: Identifiable, Codable, Equatable, Hashable, Sendable {
     public var id: UUID
     public var name: String
     public var description: String
     public var auth: APIAuthConfig
+    public var headers: [APIKeyValueItem]
     public var preRequestScript: String
     public var postResponseScript: String
     public var folders: [APIFolder]
@@ -388,6 +407,7 @@ public struct APIFolder: Identifiable, Codable, Equatable, Hashable, Sendable {
         name: String = "New Folder",
         description: String = "",
         auth: APIAuthConfig = .inherit,
+        headers: [APIKeyValueItem] = [],
         preRequestScript: String = "",
         postResponseScript: String = "",
         folders: [APIFolder] = [],
@@ -397,6 +417,7 @@ public struct APIFolder: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.name = name
         self.description = description
         self.auth = auth
+        self.headers = headers
         self.preRequestScript = preRequestScript
         self.postResponseScript = postResponseScript
         self.folders = folders
@@ -404,7 +425,7 @@ public struct APIFolder: Identifiable, Codable, Equatable, Hashable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, description, auth, preRequestScript, postResponseScript, folders, requests
+        case id, name, description, auth, headers, preRequestScript, postResponseScript, folders, requests
     }
 
     public init(from decoder: Decoder) throws {
@@ -413,6 +434,7 @@ public struct APIFolder: Identifiable, Codable, Equatable, Hashable, Sendable {
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? "New Folder"
         description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
         auth = try c.decodeIfPresent(APIAuthConfig.self, forKey: .auth) ?? .inherit
+        headers = try c.decodeIfPresent([APIKeyValueItem].self, forKey: .headers) ?? []
         preRequestScript = try c.decodeIfPresent(String.self, forKey: .preRequestScript) ?? ""
         postResponseScript = try c.decodeIfPresent(String.self, forKey: .postResponseScript) ?? ""
         folders = try c.decodeIfPresent([APIFolder].self, forKey: .folders) ?? []
@@ -421,6 +443,10 @@ public struct APIFolder: Identifiable, Codable, Equatable, Hashable, Sendable {
 
     public var totalRequestCount: Int {
         requests.count + folders.reduce(0) { $0 + $1.totalRequestCount }
+    }
+
+    public var enabledHeaderCount: Int {
+        headers.filter { $0.isEnabled && !$0.key.trimmingCharacters(in: .whitespaces).isEmpty }.count
     }
 
     public var hasScripts: Bool {
@@ -528,6 +554,30 @@ public struct APIFolder: Identifiable, Codable, Equatable, Hashable, Sendable {
         return nil
     }
 
+    public func ancestorHeaderLayers(forFolderID targetID: UUID) -> [(sourceName: String, headers: [APIKeyValueItem])]? {
+        if id == targetID { return [] }
+        let ownLayer = ("Folder: \(name)", headers)
+        for sub in folders {
+            if let child = sub.ancestorHeaderLayers(forFolderID: targetID) {
+                return [ownLayer] + child
+            }
+        }
+        return nil
+    }
+
+    public func ancestorHeaderLayers(forRequestID targetID: UUID) -> [(sourceName: String, headers: [APIKeyValueItem])]? {
+        let ownLayer = ("Folder: \(name)", headers)
+        if requests.contains(where: { $0.id == targetID }) {
+            return [ownLayer]
+        }
+        for sub in folders {
+            if let child = sub.ancestorHeaderLayers(forRequestID: targetID) {
+                return [ownLayer] + child
+            }
+        }
+        return nil
+    }
+
     public func ancestorPath(forFolderID targetID: UUID) -> [String]? {
         if id == targetID { return [name] }
         for sub in folders {
@@ -544,6 +594,7 @@ public struct APIFolder: Identifiable, Codable, Equatable, Hashable, Sendable {
             name = updated.name
             description = updated.description
             auth = updated.auth
+            headers = updated.headers
             preRequestScript = updated.preRequestScript
             postResponseScript = updated.postResponseScript
             return true
@@ -657,6 +708,7 @@ public struct APICollection: Identifiable, Codable, Equatable, Hashable, Sendabl
     public var description: String
     public var sourceFormat: APISourceFormat
     public var auth: APIAuthConfig
+    public var headers: [APIKeyValueItem]
     public var variables: [APIKeyValueItem]
     public var preRequestScript: String
     public var postResponseScript: String
@@ -672,6 +724,7 @@ public struct APICollection: Identifiable, Codable, Equatable, Hashable, Sendabl
         description: String = "",
         sourceFormat: APISourceFormat = .ceptra,
         auth: APIAuthConfig = .none,
+        headers: [APIKeyValueItem] = [],
         variables: [APIKeyValueItem] = [],
         preRequestScript: String = "",
         postResponseScript: String = "",
@@ -686,6 +739,7 @@ public struct APICollection: Identifiable, Codable, Equatable, Hashable, Sendabl
         self.description = description
         self.sourceFormat = sourceFormat
         self.auth = auth
+        self.headers = headers
         self.variables = variables
         self.preRequestScript = preRequestScript
         self.postResponseScript = postResponseScript
@@ -697,7 +751,7 @@ public struct APICollection: Identifiable, Codable, Equatable, Hashable, Sendabl
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, description, sourceFormat, auth, variables, preRequestScript, postResponseScript, pinnedEnvironmentID, folders, requests, createdAt, updatedAt
+        case id, name, description, sourceFormat, auth, headers, variables, preRequestScript, postResponseScript, pinnedEnvironmentID, folders, requests, createdAt, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -707,6 +761,7 @@ public struct APICollection: Identifiable, Codable, Equatable, Hashable, Sendabl
         description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
         sourceFormat = try c.decodeIfPresent(APISourceFormat.self, forKey: .sourceFormat) ?? .ceptra
         auth = try c.decodeIfPresent(APIAuthConfig.self, forKey: .auth) ?? .none
+        headers = try c.decodeIfPresent([APIKeyValueItem].self, forKey: .headers) ?? []
         variables = try c.decodeIfPresent([APIKeyValueItem].self, forKey: .variables) ?? []
         preRequestScript = try c.decodeIfPresent(String.self, forKey: .preRequestScript) ?? ""
         postResponseScript = try c.decodeIfPresent(String.self, forKey: .postResponseScript) ?? ""
@@ -721,9 +776,127 @@ public struct APICollection: Identifiable, Codable, Equatable, Hashable, Sendabl
         requests.count + folders.reduce(0) { $0 + $1.totalRequestCount }
     }
 
+    public var enabledHeaderCount: Int {
+        headers.filter { $0.isEnabled && !$0.key.trimmingCharacters(in: .whitespaces).isEmpty }.count
+    }
+
     public var hasScripts: Bool {
         !preRequestScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !postResponseScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Merges header layers from outermost (`Root Collection`) to innermost (`Request`),
+    /// using case-insensitive header name matching so child layers override parent layers.
+    public static func mergeHeaderLayers(_ layers: [[APIKeyValueItem]]) -> [APIKeyValueItem] {
+        var result: [APIKeyValueItem] = []
+        var indexByLowerKey: [String: Int] = [:]
+        for layer in layers {
+            for item in layer where item.isEnabled {
+                let trimmedKey = item.key.trimmingCharacters(in: .whitespaces)
+                guard !trimmedKey.isEmpty else { continue }
+                let lower = trimmedKey.lowercased()
+                if let existingIdx = indexByLowerKey[lower] {
+                    result[existingIdx] = item
+                } else {
+                    indexByLowerKey[lower] = result.count
+                    result.append(item)
+                }
+            }
+        }
+        return result
+    }
+
+    private static func annotateInheritedLayers(
+        _ ancestorLayers: [(sourceName: String, headers: [APIKeyValueItem])],
+        childLayer: (sourceName: String, headers: [APIKeyValueItem])?
+    ) -> [APIInheritedHeader] {
+        var allLayers = ancestorLayers
+        if let childLayer {
+            allLayers.append(childLayer)
+        }
+
+        // For each ancestor entry, check whether any later layer (or later entry in same layer) overrides it
+        var annotated: [APIInheritedHeader] = []
+        for (layerIdx, layer) in ancestorLayers.enumerated() {
+            for (itemIdx, item) in layer.headers.enumerated() where item.isEnabled {
+                let key = item.key.trimmingCharacters(in: .whitespaces).lowercased()
+                guard !key.isEmpty else { continue }
+
+                var winnerSource: String? = nil
+                // Later duplicate in the same layer
+                if itemIdx + 1 < layer.headers.count {
+                    for later in layer.headers[(itemIdx + 1)...] where later.isEnabled {
+                        if later.key.trimmingCharacters(in: .whitespaces).lowercased() == key {
+                            winnerSource = layer.sourceName
+                        }
+                    }
+                }
+                // Later layer (deeper folder or current request/folder)
+                if layerIdx + 1 < allLayers.count {
+                    for laterLayer in allLayers[(layerIdx + 1)...] {
+                        for later in laterLayer.headers where later.isEnabled {
+                            if later.key.trimmingCharacters(in: .whitespaces).lowercased() == key {
+                                winnerSource = laterLayer.sourceName
+                            }
+                        }
+                    }
+                }
+
+                annotated.append(APIInheritedHeader(item: item, sourceName: layer.sourceName, overriddenBy: winnerSource))
+            }
+        }
+        return annotated
+    }
+
+    /// Returns annotated headers inherited by `targetID` folder from the root collection and any outer parent folders.
+    public func inheritedHeaders(forFolderID targetID: UUID) -> [APIInheritedHeader] {
+        let rootLayer = ("Collection: \(name)", headers)
+        for folder in folders {
+            if let subLayers = folder.ancestorHeaderLayers(forFolderID: targetID) {
+                let ownHeaders = self.folder(withID: targetID)?.headers ?? []
+                return Self.annotateInheritedLayers(
+                    [rootLayer] + subLayers,
+                    childLayer: ("This Folder", ownHeaders)
+                )
+            }
+        }
+        return []
+    }
+
+    /// Returns annotated headers inherited by `targetID` request along `Collection → Folder → Subfolder`.
+    public func inheritedHeaders(forRequestID targetID: UUID) -> [APIInheritedHeader] {
+        let rootLayer = ("Collection: \(name)", headers)
+        let ownHeaders = request(withID: targetID)?.request.headers ?? []
+        if requests.contains(where: { $0.id == targetID }) {
+            return Self.annotateInheritedLayers([rootLayer], childLayer: ("Request", ownHeaders))
+        }
+        for folder in folders {
+            if let subLayers = folder.ancestorHeaderLayers(forRequestID: targetID) {
+                return Self.annotateInheritedLayers([rootLayer] + subLayers, childLayer: ("Request", ownHeaders))
+            }
+        }
+        return Self.annotateInheritedLayers([rootLayer], childLayer: ("Request", ownHeaders))
+    }
+
+    /// Returns merged winning headers from ancestor layers only (`Collection → Folder → Subfolder`) for `targetID` request.
+    public func inheritedEffectiveHeaders(forRequestID targetID: UUID) -> [APIKeyValueItem] {
+        var layers: [[APIKeyValueItem]] = [headers]
+        if !requests.contains(where: { $0.id == targetID }) {
+            for folder in folders {
+                if let subLayers = folder.ancestorHeaderLayers(forRequestID: targetID) {
+                    layers.append(contentsOf: subLayers.map(\.headers))
+                    break
+                }
+            }
+        }
+        return Self.mergeHeaderLayers(layers)
+    }
+
+    /// Returns the final effective headers for `targetID` request (`Collection → Folder → Subfolder → Request`).
+    public func effectiveHeaders(forRequestID targetID: UUID) -> [APIKeyValueItem] {
+        let ancestorMerged = inheritedEffectiveHeaders(forRequestID: targetID)
+        let ownHeaders = request(withID: targetID)?.request.headers ?? []
+        return Self.mergeHeaderLayers([ancestorMerged, ownHeaders])
     }
 
     public func allFolderIDs() -> [UUID] {

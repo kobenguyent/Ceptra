@@ -190,6 +190,7 @@ struct APIStudioView: View {
                         breadcrumb: fctx.breadcrumb,
                         inheritedAuth: fctx.inheritedAuth,
                         inheritedAuthSource: fctx.inheritedAuthSource,
+                        inheritedHeaders: fctx.inheritedHeaders,
                         onSelectCollection: {
                             appState.selectAPICollection(id: fctx.collection.id)
                         },
@@ -905,6 +906,12 @@ struct APIStudioView: View {
                             .foregroundStyle(CeptraTheme.success)
                             .help("Collection Auth: \(col.auth.kind.displayName)")
                     }
+                    if col.enabledHeaderCount > 0 {
+                        Image(systemName: "list.bullet.rectangle")
+                            .font(.system(size: 8.5))
+                            .foregroundStyle(CeptraTheme.cyan)
+                            .help("\(col.enabledHeaderCount) shared collection header(s)")
+                    }
                     if col.hasScripts {
                         Image(systemName: "chevron.left.forwardslash.chevron.right")
                             .font(.system(size: 8.5, weight: .semibold))
@@ -927,7 +934,7 @@ struct APIStudioView: View {
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
             )
             .contextMenu {
-                Button("Configure Collection (Auth, Vars, Scripts)") {
+                Button("Configure Collection (Auth, Headers, Vars, Scripts)") {
                     appState.selectAPICollection(id: col.id)
                 }
                 Menu("Pin Environment") {
@@ -1055,6 +1062,12 @@ struct APIStudioView: View {
                                 .foregroundStyle(CeptraTheme.success)
                                 .help("Folder Auth: \(folder.auth.kind.displayName)")
                         }
+                        if folder.enabledHeaderCount > 0 {
+                            Image(systemName: "list.bullet.rectangle")
+                                .font(.system(size: 8.5))
+                                .foregroundStyle(CeptraTheme.cyan)
+                                .help("\(folder.enabledHeaderCount) shared folder header(s)")
+                        }
                         if folder.hasScripts {
                             Image(systemName: "chevron.left.forwardslash.chevron.right")
                                 .font(.system(size: 8.5, weight: .semibold))
@@ -1074,7 +1087,7 @@ struct APIStudioView: View {
                 .padding(.vertical, 4)
                 .background(isSelectedFolder ? CeptraTheme.activeBG : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 .contextMenu {
-                    Button("Configure Folder (Auth & Scripts)") {
+                    Button("Configure Folder (Auth, Headers & Scripts)") {
                         appState.selectAPIFolder(id: folder.id, inCollection: col.id)
                     }
                     Divider()
@@ -1149,7 +1162,8 @@ struct APIStudioView: View {
                 let auth = col.request(withID: req.id)?.effectiveAuth ?? req.auth
                 let effEnv = appState.effectiveAPIEnvironment(for: col).environment
                 let vars = APIVariableResolver.mergedVariables(collection: col, environment: effEnv)
-                let curl = APICodeGenerator.snippet(for: req, effectiveAuth: auth, variables: vars, language: .curl)
+                let inherited = col.inheritedEffectiveHeaders(forRequestID: req.id)
+                let curl = APICodeGenerator.snippet(for: req, effectiveAuth: auth, variables: vars, inheritedHeaders: inherited, language: .curl)
                 appState.copyTextToPasteboard(curl, label: "cURL command")
             }
             Divider()
@@ -1408,7 +1422,7 @@ struct APIStudioView: View {
                 HStack(spacing: 2) {
                     ForEach(RequestEditorTab.allCases) { tab in
                         let selected = activeRequestTab == tab
-                        let badge = requestTabCountBadge(tab, request: request)
+                        let badge = requestTabCountBadge(tab, request: request, in: collection)
                         Button {
                             activeRequestTab = tab
                         } label: {
@@ -1459,13 +1473,13 @@ struct APIStudioView: View {
         }
     }
 
-    private func requestTabCountBadge(_ tab: RequestEditorTab, request: APIRequestItem) -> String? {
+    private func requestTabCountBadge(_ tab: RequestEditorTab, request: APIRequestItem, in collection: APICollection) -> String? {
         switch tab {
         case .params:
             let n = request.queryParams.filter(\.isEnabled).count
             return n > 0 ? "\(n)" : nil
         case .headers:
-            let n = request.headers.filter(\.isEnabled).count
+            let n = collection.effectiveHeaders(forRequestID: request.id).count
             return n > 0 ? "\(n)" : nil
         case .auth:
             return request.auth.kind == .none || request.auth.kind == .inherit ? nil : "•"
@@ -1496,25 +1510,12 @@ struct APIStudioView: View {
             }
 
         case .headers:
-            VStack(spacing: 0) {
-                HStack(spacing: 6) {
-                    Text("Quick Add:")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(CeptraTheme.textMuted)
-                    quickHeaderChip("Accept: application/json", key: "Accept", value: "application/json", request: request)
-                    quickHeaderChip("Content-Type: JSON", key: "Content-Type", value: "application/json", request: request)
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 8)
-                keyValueEditor(
-                    items: request.headers,
-                    keyPlaceholder: "Header",
-                    valuePlaceholder: "Value or {{variable}}",
-                    addLabel: "Add Header"
-                ) { updated in
-                    var r = request; r.headers = updated; appState.updateAPIRequest(r)
-                }
+            APIHeadersEditorView(
+                headers: request.headers,
+                inheritedHeaders: collection.inheritedHeaders(forRequestID: request.id),
+                addLabel: "Add Header"
+            ) { updated in
+                var r = request; r.headers = updated; appState.updateAPIRequest(r)
             }
 
         case .auth:
@@ -1542,25 +1543,6 @@ struct APIStudioView: View {
         case .scripts:
             scriptsEditor(for: request, in: collection)
         }
-    }
-
-    private func quickHeaderChip(_ title: String, key: String, value: String, request: APIRequestItem) -> some View {
-        Button(title) {
-            var r = request
-            if let idx = r.headers.firstIndex(where: { $0.key.caseInsensitiveCompare(key) == .orderedSame }) {
-                r.headers[idx].value = value
-                r.headers[idx].isEnabled = true
-            } else {
-                r.headers.append(APIKeyValueItem(key: key, value: value))
-            }
-            appState.updateAPIRequest(r)
-        }
-        .font(.system(size: 10.5, weight: .medium))
-        .foregroundStyle(CeptraTheme.textSecondary)
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(CeptraTheme.hoverBG, in: Capsule())
-        .buttonStyle(.plain)
     }
 
     private func keyValueEditor(
@@ -2173,6 +2155,7 @@ struct APIStudioView: View {
                 for: request,
                 effectiveAuth: effectiveAuth,
                 variables: mergedVars,
+                inheritedHeaders: collection.inheritedEffectiveHeaders(forRequestID: request.id),
                 language: selectedSnippetLang
             )
             let codeLang = APICodeLanguage.from(snippetLanguage: selectedSnippetLang)

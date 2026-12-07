@@ -342,7 +342,222 @@ struct APIScriptsPairEditorView: View {
     }
 }
 
-// MARK: - Root Collection Editor (Overview, Pinned Env, Auth, Variables, Scripts)
+// MARK: - Reusable Hierarchical Headers Editor (Collection, Folder, Subfolder, and Request)
+
+struct APIHeadersEditorView: View {
+    let headers: [APIKeyValueItem]
+    var inheritedHeaders: [APIInheritedHeader] = []
+    var scopeHint: String? = nil
+    var addLabel: String = "Add Header"
+    let onChange: ([APIKeyValueItem]) -> Void
+
+    @State private var showInherited: Bool = true
+
+    private var activeInheritedCount: Int {
+        inheritedHeaders.filter { !$0.isOverridden }.count
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                if let scopeHint {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.down.right.circle")
+                            .font(.system(size: 11))
+                            .foregroundStyle(CeptraTheme.cyan)
+                        Text(scopeHint)
+                            .font(.system(size: 11))
+                            .foregroundStyle(CeptraTheme.textSecondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(CeptraTheme.panelBG, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(CeptraTheme.border, lineWidth: 1))
+                }
+
+                // Quick-add common headers
+                HStack(spacing: 6) {
+                    Text("Quick Add:")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(CeptraTheme.textMuted)
+                    quickHeaderChip("Accept: application/json", key: "Accept", value: "application/json")
+                    quickHeaderChip("Content-Type: JSON", key: "Content-Type", value: "application/json")
+                    quickHeaderChip("X-Request-Id: {{$guid}}", key: "X-Request-Id", value: "{{$guid}}")
+                    Spacer()
+                }
+
+                // Own editable headers
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(headers.enumerated()), id: \.element.id) { idx, item in
+                        HStack(spacing: 6) {
+                            Toggle("", isOn: Binding(
+                                get: { item.isEnabled },
+                                set: { var copy = headers; copy[idx].isEnabled = $0; onChange(copy) }
+                            ))
+                            .toggleStyle(.checkbox)
+                            .labelsHidden()
+
+                            TextField("Header", text: Binding(
+                                get: { item.key },
+                                set: { var copy = headers; copy[idx].key = $0; onChange(copy) }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+
+                            TextField("Value or {{variable}}", text: Binding(
+                                get: { item.value },
+                                set: { var copy = headers; copy[idx].value = $0; onChange(copy) }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+
+                            Button {
+                                var copy = headers
+                                copy.remove(at: idx)
+                                onChange(copy)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(CeptraTheme.textMuted)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    Button {
+                        var copy = headers
+                        copy.append(APIKeyValueItem())
+                        onChange(copy)
+                    } label: {
+                        Label(addLabel, systemImage: "plus")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(CeptraTheme.accent)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 2)
+                }
+
+                // Collapsible Inherited Headers Section (`Root → Folder → Subfolder → Request`)
+                if !inheritedHeaders.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button {
+                            showInherited.toggle()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: showInherited ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(CeptraTheme.textMuted)
+                                    .frame(width: 10)
+                                Text("INHERITED HEADERS")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .tracking(0.5)
+                                    .foregroundStyle(CeptraTheme.textMuted)
+                                Text("\(activeInheritedCount) active\(inheritedHeaders.count > activeInheritedCount ? " · \(inheritedHeaders.count - activeInheritedCount) overridden" : "")")
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(CeptraTheme.cyan)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(CeptraTheme.cyan.opacity(0.12), in: Capsule())
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if showInherited {
+                            VStack(spacing: 4) {
+                                ForEach(inheritedHeaders) { inherited in
+                                    HStack(spacing: 8) {
+                                        Text(inherited.item.key)
+                                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(inherited.isOverridden ? CeptraTheme.textMuted : CeptraTheme.textPrimary)
+                                            .strikethrough(inherited.isOverridden)
+                                            .frame(minWidth: 140, alignment: .leading)
+                                            .lineLimit(1)
+
+                                        Text(inherited.item.value)
+                                            .font(.system(size: 11.5, design: .monospaced))
+                                            .foregroundStyle(inherited.isOverridden ? CeptraTheme.textMuted : CeptraTheme.textSecondary)
+                                            .strikethrough(inherited.isOverridden)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .textSelection(.enabled)
+
+                                        Spacer(minLength: 6)
+
+                                        Text(inherited.sourceName)
+                                            .font(.system(size: 9.5, weight: .medium))
+                                            .foregroundStyle(CeptraTheme.textMuted)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1.5)
+                                            .background(CeptraTheme.hoverBG, in: Capsule())
+                                            .lineLimit(1)
+
+                                        if let winner = inherited.overriddenBy {
+                                            Text("Overridden by \(winner)")
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                                .foregroundStyle(CeptraTheme.accentWarm)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1.5)
+                                                .background(CeptraTheme.accentWarm.opacity(0.14), in: Capsule())
+                                                .lineLimit(1)
+                                        } else {
+                                            Button("Override") {
+                                                upsertHeader(key: inherited.item.key, value: inherited.item.value)
+                                            }
+                                            .font(.system(size: 10, weight: .medium))
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.mini)
+                                            .help("Copy into this level to override the inherited value")
+                                        }
+                                    }
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        CeptraTheme.panelBG.opacity(inherited.isOverridden ? 0.55 : 0.95),
+                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .strokeBorder(CeptraTheme.border.opacity(inherited.isOverridden ? 0.55 : 1), lineWidth: 1)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+            }
+            .padding(12)
+        }
+    }
+
+    private func quickHeaderChip(_ title: String, key: String, value: String) -> some View {
+        Button(title) {
+            upsertHeader(key: key, value: value)
+        }
+        .font(.system(size: 10.5, weight: .medium))
+        .foregroundStyle(CeptraTheme.textSecondary)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3)
+        .background(CeptraTheme.hoverBG, in: Capsule())
+        .buttonStyle(.plain)
+    }
+
+    private func upsertHeader(key: String, value: String) {
+        var copy = headers
+        if let idx = copy.firstIndex(where: { $0.key.caseInsensitiveCompare(key) == .orderedSame }) {
+            copy[idx].value = value
+            copy[idx].isEnabled = true
+        } else {
+            copy.append(APIKeyValueItem(key: key, value: value))
+        }
+        onChange(copy)
+    }
+}
+
+// MARK: - Root Collection Editor (Overview, Pinned Env, Auth, Headers, Variables, Scripts)
 
 struct APICollectionEditorView: View {
     @EnvironmentObject var appState: AppState
@@ -355,6 +570,7 @@ struct APICollectionEditorView: View {
     enum Tab: String, CaseIterable, Identifiable {
         case overview = "Overview"
         case auth = "Auth"
+        case headers = "Headers"
         case variables = "Variables"
         case scripts = "Scripts"
         var id: String { rawValue }
@@ -524,6 +740,17 @@ struct APICollectionEditorView: View {
                     copy.updatedAt = Date()
                     appState.updateAPICollection(copy)
                 }
+            case .headers:
+                APIHeadersEditorView(
+                    headers: collection.headers,
+                    scopeHint: "Default headers inherited by every folder, subfolder, and request in \"\(collection.name)\". Precedence: Root → Folder → Subfolder → Request (innermost wins, case-insensitive).",
+                    addLabel: "Add Collection Header"
+                ) { updatedHeaders in
+                    var copy = collection
+                    copy.headers = updatedHeaders
+                    copy.updatedAt = Date()
+                    appState.updateAPICollection(copy)
+                }
             case .variables:
                 variablesTab
             case .scripts:
@@ -547,6 +774,9 @@ struct APICollectionEditorView: View {
         switch tab {
         case .overview: return nil
         case .auth: return (collection.auth.kind == .none || collection.auth.kind == .inherit) ? nil : "•"
+        case .headers:
+            let n = collection.enabledHeaderCount
+            return n > 0 ? "\(n)" : nil
         case .variables:
             let n = collection.variables.filter(\.isEnabled).count
             return n > 0 ? "\(n)" : nil
@@ -562,6 +792,7 @@ struct APICollectionEditorView: View {
                 HStack(spacing: 10) {
                     metricCard(title: "Requests", value: "\(collection.totalRequestCount)", icon: "paperplane", tint: CeptraTheme.accent)
                     metricCard(title: "Folders", value: "\(collection.allFolderIDs().count)", icon: "folder", tint: CeptraTheme.accentWarm)
+                    metricCard(title: "Headers", value: "\(collection.enabledHeaderCount)", icon: "list.bullet.rectangle", tint: CeptraTheme.violet)
                     metricCard(title: "Variables", value: "\(collection.variables.filter(\.isEnabled).count)", icon: "curlybraces", tint: CeptraTheme.cyan)
                     metricCard(
                         title: "Default Auth",
@@ -802,6 +1033,7 @@ struct APIFolderEditorView: View {
     let breadcrumb: [String]
     let inheritedAuth: APIAuthConfig
     let inheritedAuthSource: String
+    let inheritedHeaders: [APIInheritedHeader]
     let onSelectCollection: () -> Void
     let onRunFolder: () -> Void
     let onAddRequest: () -> Void
@@ -810,6 +1042,7 @@ struct APIFolderEditorView: View {
     enum Tab: String, CaseIterable, Identifiable {
         case overview = "Overview"
         case auth = "Auth"
+        case headers = "Headers"
         case scripts = "Scripts"
         var id: String { rawValue }
     }
@@ -991,6 +1224,18 @@ struct APIFolderEditorView: View {
                     appState.updateAPIFolder(copy, inCollection: collection.id)
                 }
 
+            case .headers:
+                APIHeadersEditorView(
+                    headers: folder.headers,
+                    inheritedHeaders: inheritedHeaders,
+                    scopeHint: "Headers defined here apply to all subfolders and requests inside \"\(folder.name)\", overriding matching headers from parent folders or the root collection.",
+                    addLabel: "Add Folder Header"
+                ) { updatedHeaders in
+                    var copy = folder
+                    copy.headers = updatedHeaders
+                    appState.updateAPIFolder(copy, inCollection: collection.id)
+                }
+
             case .scripts:
                 APIScriptsPairEditorView(
                     preRequestScript: Binding(
@@ -1013,6 +1258,9 @@ struct APIFolderEditorView: View {
         switch tab {
         case .overview: return nil
         case .auth: return (folder.auth.kind == .inherit || folder.auth.kind == .none) ? nil : "•"
+        case .headers:
+            let total = folder.enabledHeaderCount + inheritedHeaders.filter { !$0.isOverridden }.count
+            return total > 0 ? "\(total)" : nil
         case .scripts: return folder.hasScripts ? "•" : nil
         }
     }

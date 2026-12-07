@@ -1049,4 +1049,195 @@ final class APIStudioTests: XCTestCase {
         XCTAssertEqual(run.summary.results[0].assertionResults.count, 2) // Folder invariant + Request test
         XCTAssertEqual(run.summary.results[1].assertionResults.count, 2) // Folder invariant + Chained test
     }
+
+    // MARK: - 11. Hierarchical Headers (Root Collection → Folder → Subfolder → Request)
+
+    func testHierarchicalHeadersPrecedenceProvenanceExportCodegenAndLiveExecution() async throws {
+        // 1. Model hierarchy: Root → Folder → Subfolder → Request (with case-insensitive overrides & disabled headers)
+        let leafReq = APIRequestItem(
+            name: "Get Admin Report",
+            method: .get,
+            url: "{{baseUrl}}/report",
+            headers: [
+                APIKeyValueItem(key: "x-app", value: "request-client"), // overrides Root X-App (case-insensitive)
+                APIKeyValueItem(key: "X-Disabled", value: "ignored", isEnabled: false),
+                APIKeyValueItem(key: "X-Req", value: "leaf")
+            ],
+            preRequestScript: #"""
+            pm.test('Pre-request sees inherited header', () => {
+              pm.expect(pm.request.headers.get('X-Root-Only')).to.equal('from-root-v1');
+              pm.expect(pm.request.headers.get('X-Env')).to.equal('subfolder-env');
+            });
+            pm.request.headers.upsert({ key: 'X-Script-Added', value: 'yes' });
+            """#
+        )
+        let subfolder = APIFolder(
+            name: "Admin",
+            headers: [
+                APIKeyValueItem(key: "X-Env", value: "subfolder-env"), // overrides Folder X-Env
+                APIKeyValueItem(key: "X-Role", value: "{{adminRole}}")
+            ],
+            requests: [leafReq]
+        )
+        let folder = APIFolder(
+            name: "API v2",
+            headers: [
+                APIKeyValueItem(key: "Accept", value: "application/json"), // overrides Root Accept
+                APIKeyValueItem(key: "X-Env", value: "folder-env"),
+                APIKeyValueItem(key: "X-Folder", value: "v2")
+            ],
+            folders: [subfolder]
+        )
+        var col = APICollection(
+            name: "Platform API",
+            headers: [
+                APIKeyValueItem(key: "X-App", value: "root-app"),
+                APIKeyValueItem(key: "Accept", value: "text/plain"),
+                APIKeyValueItem(key: "X-Root-Only", value: "from-root-{{apiVer}}"),
+                APIKeyValueItem(key: "X-Root-Disabled", value: "nope", isEnabled: false)
+            ],
+            folders: [folder]
+        )
+
+        // Effective merged headers on leaf request
+        let effective = col.effectiveHeaders(forRequestID: leafReq.id)
+        let effDict = Dictionary(uniqueKeysWithValues: effective.map { ($0.key.lowercased(), ($0.key, $0.value)) })
+        XCTAssertEqual(effDict["x-app"]?.0, "x-app")
+        XCTAssertEqual(effDict["x-app"]?.1, "request-client")
+        XCTAssertEqual(effDict["accept"]?.1, "application/json")
+        XCTAssertEqual(effDict["x-root-only"]?.1, "from-root-{{apiVer}}")
+        XCTAssertEqual(effDict["x-env"]?.1, "subfolder-env")
+        XCTAssertEqual(effDict["x-folder"]?.1, "v2")
+        XCTAssertEqual(effDict["x-role"]?.1, "{{adminRole}}")
+        XCTAssertEqual(effDict["x-req"]?.1, "leaf")
+        XCTAssertNil(effDict["x-disabled"])
+        XCTAssertNil(effDict["x-root-disabled"])
+
+        // Provenance / override annotations on leaf request
+        let reqInherited = col.inheritedHeaders(forRequestID: leafReq.id)
+        let rootApp = try XCTUnwrap(reqInherited.first(where: { $0.item.key == "X-App" && $0.sourceName == "Collection: Platform API" }))
+        XCTAssertEqual(rootApp.overriddenBy, "Request")
+        let rootAccept = try XCTUnwrap(reqInherited.first(where: { $0.item.key == "Accept" && $0.sourceName == "Collection: Platform API" }))
+        XCTAssertEqual(rootAccept.overriddenBy, "Folder: API v2")
+        let folderEnv = try XCTUnwrap(reqInherited.first(where: { $0.item.key == "X-Env" && $0.sourceName == "Folder: API v2" }))
+        XCTAssertEqual(folderEnv.overriddenBy, "Folder: Admin")
+        let subEnv = try XCTUnwrap(reqInherited.first(where: { $0.item.key == "X-Env" && $0.sourceName == "Folder: Admin" }))
+        XCTAssertNil(subEnv.overriddenBy)
+
+        // Provenance annotations on subfolder
+        let subInherited = col.inheritedHeaders(forFolderID: subfolder.id)
+        let folderEnvAtSub = try XCTUnwrap(subInherited.first(where: { $0.item.key == "X-Env" && $0.sourceName == "Folder: API v2" }))
+        XCTAssertEqual(folderEnvAtSub.overriddenBy, "This Folder")
+
+        // Variable inspection surfaces {{variables}} used inside inherited root & subfolder headers
+        let env = APIEnvironment(name: "Demo", variables: [
+            APIEnvironmentVariable(key: "apiVer", initialValue: "v1"),
+            APIEnvironmentVariable(key: "adminRole", initialValue: "superadmin")
+        ])
+        let inspected = APIVariableResolver.inspectVariables(collection: col, environment: env, request: leafReq, effectiveAuth: APIAuthConfig.none)
+        let usedKeys = Set(inspected.filter(\.isReferencedInRequest).map(\.key))
+        XCTAssertTrue(usedKeys.contains("apiVer"))
+        XCTAssertTrue(usedKeys.contains("adminRole"))
+
+        // Code generation includes inherited headers & resolved overrides
+        let mergedVars = APIVariableResolver.mergedVariables(collection: col, environment: env)
+        let curl = APICodeGenerator.snippet(
+            for: leafReq,
+            effectiveAuth: .none,
+            variables: mergedVars,
+            inheritedHeaders: col.inheritedEffectiveHeaders(forRequestID: leafReq.id),
+            language: .curl
+        )
+        XCTAssertTrue(curl.contains("x-app: request-client"))
+        XCTAssertFalse(curl.contains("root-app"))
+        XCTAssertTrue(curl.contains("X-Root-Only: from-root-v1"))
+        XCTAssertTrue(curl.contains("X-Role: superadmin"))
+
+        let pwSuite = APICodeGenerator.generateTestFile(for: col, environment: env, framework: .playwright)
+        XCTAssertTrue(pwSuite.content.contains("'X-Folder': 'v2'"))
+        XCTAssertTrue(pwSuite.content.contains("'X-Env': 'subfolder-env'"))
+
+        // updateFolder preserves children while updating headers
+        var editedSub = subfolder
+        editedSub.headers.append(APIKeyValueItem(key: "X-Extra", value: "sub2"))
+        XCTAssertTrue(col.updateFolder(editedSub))
+        XCTAssertEqual(col.folder(withID: subfolder.id)?.enabledHeaderCount, 3)
+        XCTAssertEqual(col.folder(withID: subfolder.id)?.requests.count, 1)
+
+        // Postman v2.1 round-trip preserves collection & folder headers; .http & Insomnia v4 export merged headers
+        let pmData = try APIFormatCodec.exportPostmanCollectionV21(col)
+        let reimported = try APIFormatCodec.importData(pmData, fileName: "headers.postman_collection.json")
+        let roundCol = try XCTUnwrap(reimported.collections.first)
+        XCTAssertEqual(roundCol.enabledHeaderCount, 3)
+        XCTAssertEqual(roundCol.folders.first?.enabledHeaderCount, 3)
+        XCTAssertEqual(roundCol.folders.first?.folders.first?.enabledHeaderCount, 3)
+
+        let httpExport = APIFormatCodec.exportHTTPFile(col)
+        XCTAssertTrue(httpExport.contains("X-Root-Only: from-root-{{apiVer}}"))
+        XCTAssertTrue(httpExport.contains("X-Env: subfolder-env"))
+        XCTAssertTrue(httpExport.contains("x-app: request-client"))
+        XCTAssertFalse(httpExport.contains("root-app"))
+
+        // 2. Live localhost execution checks actual headers over the wire
+        let pythonExec = "/usr/bin/python3"
+        guard FileManager.default.isExecutableFile(atPath: pythonExec) else { return }
+
+        let serverScript = #"""
+        import http.server, json
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_GET(self):
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                body = json.dumps(hdrs).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        print(srv.server_address[1], flush=True)
+        srv.serve_forever()
+        """#
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pythonExec)
+        proc.arguments = ["-u", "-c", serverScript]
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = Pipe()
+        try proc.run()
+        defer { proc.terminate() }
+
+        var portBuf = Data()
+        while true {
+            let chunk = outPipe.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            portBuf.append(chunk)
+            if portBuf.contains(10) { break }
+        }
+        let port = try XCTUnwrap(Int((String(data: portBuf, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)))
+
+        let liveEnv = APIEnvironment(name: "Live", variables: [
+            APIEnvironmentVariable(key: "baseUrl", initialValue: "http://127.0.0.1:\(port)"),
+            APIEnvironmentVariable(key: "apiVer", initialValue: "v1"),
+            APIEnvironmentVariable(key: "adminRole", initialValue: "superadmin")
+        ])
+
+        let run = await APIRequestRunner.runCollection(col, environment: liveEnv)
+        let firstResult = try XCTUnwrap(run.summary.results.first)
+        XCTAssertEqual(firstResult.statusCode, 200)
+        XCTAssertTrue(firstResult.allAssertionsPassed, "Expected pre-request pm.test to pass: \(firstResult.assertionResults)")
+
+        let echoed = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(firstResult.responseBody.utf8)) as? [String: String])
+        XCTAssertEqual(echoed["x-app"], "request-client")
+        XCTAssertEqual(echoed["accept"], "application/json")
+        XCTAssertEqual(echoed["x-root-only"], "from-root-v1")
+        XCTAssertEqual(echoed["x-folder"], "v2")
+        XCTAssertEqual(echoed["x-env"], "subfolder-env")
+        XCTAssertEqual(echoed["x-role"], "superadmin")
+        XCTAssertEqual(echoed["x-extra"], "sub2")
+        XCTAssertEqual(echoed["x-req"], "leaf")
+        XCTAssertEqual(echoed["x-script-added"], "yes")
+        XCTAssertNil(echoed["x-disabled"])
+        XCTAssertNil(echoed["x-root-disabled"])
+    }
 }

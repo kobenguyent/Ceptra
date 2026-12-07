@@ -32,6 +32,7 @@ public enum APIRequestRunner {
         collectionVariables: [String: String]? = nil,
         environmentVariables: [String: String]? = nil,
         folderPath: String = "",
+        inheritedHeaders: [APIKeyValueItem] = [],
         inheritedPreRequestScripts: [APIScriptUnit] = [],
         inheritedPostResponseScripts: [APIScriptUnit] = [],
         options: APIRunOptions = APIRunOptions()
@@ -63,13 +64,27 @@ public enum APIRequestRunner {
         var accumulatedColUpdates: [String: String] = [:]
         var accumulatedColUnsets: Set<String> = []
 
-        // Build initial headers visible to `pm.request.headers`
-        var initialHeaders: [String: String] = [:]
-        for h in request.headers where h.isEnabled {
-            let k = APIVariableResolver.resolve(h.key, variables: activeVars).trimmingCharacters(in: .whitespaces)
-            guard !k.isEmpty else { continue }
-            initialHeaders[k] = APIVariableResolver.resolve(h.value, variables: activeVars)
+        // Build merged headers (Root Collection → Folder → Subfolder → Request, case-insensitive override)
+        let mergedHeaderItems = APICollection.mergeHeaderLayers([inheritedHeaders, request.headers])
+
+        func resolveHeaderDict(from items: [APIKeyValueItem], using vars: [String: String]) -> [String: String] {
+            var dict: [String: String] = [:]
+            var keyByLower: [String: String] = [:]
+            for h in items where h.isEnabled {
+                let k = APIVariableResolver.resolve(h.key, variables: vars).trimmingCharacters(in: .whitespaces)
+                guard !k.isEmpty else { continue }
+                let lower = k.lowercased()
+                if let prevKey = keyByLower[lower], prevKey != k {
+                    dict.removeValue(forKey: prevKey)
+                }
+                keyByLower[lower] = k
+                dict[k] = APIVariableResolver.resolve(h.value, variables: vars)
+            }
+            return dict
         }
+
+        // Initial headers visible to `pm.request.headers`
+        let initialHeaders = resolveHeaderDict(from: mergedHeaderItems, using: activeVars)
 
         var preScripts = inheritedPreRequestScripts
         if !request.preRequestScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -173,20 +188,22 @@ public enum APIRequestRunner {
             )
         }
 
-        // 2. Build headers + Auth (respecting pre-request variable updates and `pm.request.headers` mutations)
+        // 2. Build headers + Auth (respecting hierarchy Root → Folder → Subfolder → Request, pre-request vars, and `pm.request.headers` mutations)
         var headers: [String: String] = [:]
         if let mutated = scriptMutatedHeaders {
+            var keyByLower: [String: String] = [:]
             for (rawK, rawV) in mutated {
                 let k = APIVariableResolver.resolve(rawK, variables: activeVars).trimmingCharacters(in: .whitespaces)
                 guard !k.isEmpty else { continue }
+                let lower = k.lowercased()
+                if let prevKey = keyByLower[lower], prevKey != k {
+                    headers.removeValue(forKey: prevKey)
+                }
+                keyByLower[lower] = k
                 headers[k] = APIVariableResolver.resolve(rawV, variables: activeVars)
             }
         } else {
-            for h in request.headers where h.isEnabled {
-                let k = APIVariableResolver.resolve(h.key, variables: activeVars).trimmingCharacters(in: .whitespaces)
-                guard !k.isEmpty else { continue }
-                headers[k] = APIVariableResolver.resolve(h.value, variables: activeVars)
-            }
+            headers = resolveHeaderDict(from: mergedHeaderItems, using: activeVars)
         }
         switch effectiveAuth.kind {
         case .bearer:
@@ -548,6 +565,7 @@ public enum APIRequestRunner {
             if Task.isCancelled { break }
             let mergedNow = colVars.merging(envVars) { _, envVal in envVal }
             let ancestorScripts = collection.ancestorScriptUnits(forRequestID: entry.request.id)
+            let ancestorHeaders = collection.inheritedEffectiveHeaders(forRequestID: entry.request.id)
             let result = await execute(
                 request: entry.request,
                 effectiveAuth: entry.effectiveAuth,
@@ -555,6 +573,7 @@ public enum APIRequestRunner {
                 collectionVariables: colVars,
                 environmentVariables: envVars,
                 folderPath: entry.folderPath,
+                inheritedHeaders: ancestorHeaders,
                 inheritedPreRequestScripts: ancestorScripts.preScripts,
                 inheritedPostResponseScripts: ancestorScripts.postScripts,
                 options: options

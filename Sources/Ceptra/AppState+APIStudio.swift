@@ -165,7 +165,8 @@ extension AppState {
         folder: APIFolder,
         breadcrumb: [String],
         inheritedAuth: APIAuthConfig,
-        inheritedAuthSource: String
+        inheritedAuthSource: String,
+        inheritedHeaders: [APIInheritedHeader]
     )? {
         guard case .folder(let cid, let fid) = apiSelectionTarget,
               let col = apiCollections.first(where: { $0.id == cid }),
@@ -173,7 +174,14 @@ extension AppState {
             return nil
         }
         let inherited = col.inheritedAuthContext(forFolderID: fid) ?? (.none, "Collection \"\(col.name)\"")
-        return (col, folder, col.ancestorPath(forFolderID: fid), inherited.auth, inherited.sourceName)
+        return (
+            col,
+            folder,
+            col.ancestorPath(forFolderID: fid),
+            inherited.auth,
+            inherited.sourceName,
+            col.inheritedHeaders(forFolderID: fid)
+        )
     }
 
     var activeAPIMergedVariables: [String: String] {
@@ -432,6 +440,7 @@ extension AppState {
                 name: f.name,
                 description: f.description,
                 auth: f.auth,
+                headers: f.headers,
                 preRequestScript: f.preRequestScript,
                 postResponseScript: f.postResponseScript,
                 folders: f.folders.map(cloneFolder),
@@ -449,6 +458,7 @@ extension AppState {
             description: src.description,
             sourceFormat: src.sourceFormat,
             auth: src.auth,
+            headers: src.headers,
             variables: src.variables,
             preRequestScript: src.preRequestScript,
             postResponseScript: src.postResponseScript,
@@ -800,6 +810,7 @@ extension AppState {
         let colID = ctx.collection.id
         let envID = effectiveEnv?.id
         let ancestorScripts = ctx.collection.ancestorScriptUnits(forRequestID: req.id)
+        let ancestorHeaders = ctx.collection.inheritedEffectiveHeaders(forRequestID: req.id)
         let opts = apiRunOptions
 
         apiExecutionTask = Task { [weak self] in
@@ -809,6 +820,7 @@ extension AppState {
                 variables: mergedVars,
                 collectionVariables: colVars,
                 environmentVariables: envVars,
+                inheritedHeaders: ancestorHeaders,
                 inheritedPreRequestScripts: ancestorScripts.preScripts,
                 inheritedPostResponseScripts: ancestorScripts.postScripts,
                 options: opts

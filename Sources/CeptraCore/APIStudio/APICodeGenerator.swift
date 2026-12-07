@@ -17,17 +17,18 @@ public enum APICodeGenerator {
         for request: APIRequestItem,
         effectiveAuth: APIAuthConfig,
         variables: [String: String],
+        inheritedHeaders: [APIKeyValueItem] = [],
         language: APICodeSnippetLanguage
     ) -> String {
         switch language {
         case .curl:
-            return generateCurl(request: request, effectiveAuth: effectiveAuth, variables: variables)
+            return generateCurl(request: request, effectiveAuth: effectiveAuth, variables: variables, inheritedHeaders: inheritedHeaders)
         case .codeceptJS:
-            return generateCodeceptSnippet(request: request, effectiveAuth: effectiveAuth, variables: variables)
+            return generateCodeceptSnippet(request: request, effectiveAuth: effectiveAuth, variables: variables, inheritedHeaders: inheritedHeaders)
         case .playwrightTS:
-            return generatePlaywrightTSSnippet(request: request, effectiveAuth: effectiveAuth, variables: variables)
+            return generatePlaywrightTSSnippet(request: request, effectiveAuth: effectiveAuth, variables: variables, inheritedHeaders: inheritedHeaders)
         case .playwrightPython:
-            return generatePlaywrightPythonSnippet(request: request, effectiveAuth: effectiveAuth, variables: variables)
+            return generatePlaywrightPythonSnippet(request: request, effectiveAuth: effectiveAuth, variables: variables, inheritedHeaders: inheritedHeaders)
         }
     }
 
@@ -49,8 +50,9 @@ public enum APICodeGenerator {
             ]
             for entry in entries {
                 let title = entry.folderPath.isEmpty ? entry.request.name : "\(entry.folderPath) — \(entry.request.name)"
+                let inherited = collection.inheritedEffectiveHeaders(forRequestID: entry.request.id)
                 out.append("Scenario('\(escapeSQ(title))', async ({ I }) => {")
-                for line in generateCodeceptBodyLines(request: entry.request, effectiveAuth: entry.effectiveAuth, variables: vars) {
+                for line in generateCodeceptBodyLines(request: entry.request, effectiveAuth: entry.effectiveAuth, variables: vars, inheritedHeaders: inherited) {
                     out.append("  \(line)")
                 }
                 out.append("});")
@@ -66,8 +68,9 @@ public enum APICodeGenerator {
             ]
             for entry in entries {
                 let title = entry.folderPath.isEmpty ? entry.request.name : "\(entry.folderPath) — \(entry.request.name)"
+                let inherited = collection.inheritedEffectiveHeaders(forRequestID: entry.request.id)
                 out.append("  test('\(escapeSQ(title))', async ({ request }) => {")
-                for line in generatePlaywrightTSBodyLines(request: entry.request, effectiveAuth: entry.effectiveAuth, variables: vars) {
+                for line in generatePlaywrightTSBodyLines(request: entry.request, effectiveAuth: entry.effectiveAuth, variables: vars, inheritedHeaders: inherited) {
                     out.append("    \(line)")
                 }
                 out.append("  });")
@@ -89,9 +92,10 @@ public enum APICodeGenerator {
                     fnName += "_\(usedNames.count + 1)"
                 }
                 usedNames.insert(fnName)
+                let inherited = collection.inheritedEffectiveHeaders(forRequestID: entry.request.id)
                 out.append("@pytest.mark.api")
                 out.append("def \(fnName)(api_request_context: APIRequestContext):")
-                for line in generatePlaywrightPythonBodyLines(request: entry.request, effectiveAuth: entry.effectiveAuth, variables: vars) {
+                for line in generatePlaywrightPythonBodyLines(request: entry.request, effectiveAuth: entry.effectiveAuth, variables: vars, inheritedHeaders: inherited) {
                     out.append("    \(line)")
                 }
                 out.append("")
@@ -105,29 +109,46 @@ public enum APICodeGenerator {
     private static func resolvedContext(
         request: APIRequestItem,
         effectiveAuth: APIAuthConfig,
-        variables: [String: String]
+        variables: [String: String],
+        inheritedHeaders: [APIKeyValueItem] = []
     ) -> (url: String, headers: [(String, String)], body: String?) {
         let base = APIVariableResolver.resolve(request.url, variables: variables)
         var params = request.queryParams.filter { $0.isEnabled && !$0.key.isEmpty }.map {
             APIKeyValueItem(key: APIVariableResolver.resolve($0.key, variables: variables), value: APIVariableResolver.resolve($0.value, variables: variables))
         }
-        var headers: [(String, String)] = request.headers.filter { $0.isEnabled && !$0.key.isEmpty }.map {
-            (APIVariableResolver.resolve($0.key, variables: variables), APIVariableResolver.resolve($0.value, variables: variables))
+        let merged = APICollection.mergeHeaderLayers([inheritedHeaders, request.headers])
+        var headers: [(String, String)] = []
+        var idxByLower: [String: Int] = [:]
+        for item in merged where item.isEnabled {
+            let k = APIVariableResolver.resolve(item.key, variables: variables).trimmingCharacters(in: .whitespaces)
+            guard !k.isEmpty else { continue }
+            let v = APIVariableResolver.resolve(item.value, variables: variables)
+            let lower = k.lowercased()
+            if let existing = idxByLower[lower] {
+                headers[existing] = (k, v)
+            } else {
+                idxByLower[lower] = headers.count
+                headers.append((k, v))
+            }
         }
         switch effectiveAuth.kind {
         case .bearer where !effectiveAuth.bearerToken.isEmpty:
-            headers.append(("Authorization", "Bearer \(APIVariableResolver.resolve(effectiveAuth.bearerToken, variables: variables))"))
+            if idxByLower["authorization"] == nil {
+                headers.append(("Authorization", "Bearer \(APIVariableResolver.resolve(effectiveAuth.bearerToken, variables: variables))"))
+            }
         case .basic:
             let u = APIVariableResolver.resolve(effectiveAuth.basicUsername, variables: variables)
             let p = APIVariableResolver.resolve(effectiveAuth.basicPassword, variables: variables)
             let b64 = Data("\(u):\(p)".utf8).base64EncodedString()
-            headers.append(("Authorization", "Basic \(b64)"))
+            if idxByLower["authorization"] == nil {
+                headers.append(("Authorization", "Basic \(b64)"))
+            }
         case .apiKey where !effectiveAuth.apiKeyName.isEmpty:
             let k = APIVariableResolver.resolve(effectiveAuth.apiKeyName, variables: variables)
             let v = APIVariableResolver.resolve(effectiveAuth.apiKeyValue, variables: variables)
             if effectiveAuth.apiKeyIn == .query {
                 params.append(APIKeyValueItem(key: k, value: v))
-            } else {
+            } else if idxByLower[k.lowercased()] == nil {
                 headers.append((k, v))
             }
         default:
@@ -157,8 +178,8 @@ public enum APICodeGenerator {
         return (url, headers, body)
     }
 
-    private static func generateCurl(request: APIRequestItem, effectiveAuth: APIAuthConfig, variables: [String: String]) -> String {
-        let ctx = resolvedContext(request: request, effectiveAuth: effectiveAuth, variables: variables)
+    private static func generateCurl(request: APIRequestItem, effectiveAuth: APIAuthConfig, variables: [String: String], inheritedHeaders: [APIKeyValueItem] = []) -> String {
+        let ctx = resolvedContext(request: request, effectiveAuth: effectiveAuth, variables: variables, inheritedHeaders: inheritedHeaders)
         var parts: [String] = ["curl -X \(request.method.rawValue) '\(escapeShellSQ(ctx.url))'"]
         for (k, v) in ctx.headers {
             parts.append("  -H '\(escapeShellSQ(k)): \(escapeShellSQ(v))'")
@@ -179,13 +200,13 @@ public enum APICodeGenerator {
         return parts.joined(separator: " \\\n")
     }
 
-    private static func generateCodeceptSnippet(request: APIRequestItem, effectiveAuth: APIAuthConfig, variables: [String: String]) -> String {
-        let lines = generateCodeceptBodyLines(request: request, effectiveAuth: effectiveAuth, variables: variables)
+    private static func generateCodeceptSnippet(request: APIRequestItem, effectiveAuth: APIAuthConfig, variables: [String: String], inheritedHeaders: [APIKeyValueItem] = []) -> String {
+        let lines = generateCodeceptBodyLines(request: request, effectiveAuth: effectiveAuth, variables: variables, inheritedHeaders: inheritedHeaders)
         return "Scenario('\(escapeSQ(request.name))', async ({ I }) => {\n" + lines.map { "  \($0)" }.joined(separator: "\n") + "\n});"
     }
 
-    private static func generateCodeceptBodyLines(request: APIRequestItem, effectiveAuth: APIAuthConfig, variables: [String: String]) -> [String] {
-        let ctx = resolvedContext(request: request, effectiveAuth: effectiveAuth, variables: variables)
+    private static func generateCodeceptBodyLines(request: APIRequestItem, effectiveAuth: APIAuthConfig, variables: [String: String], inheritedHeaders: [APIKeyValueItem] = []) -> [String] {
+        let ctx = resolvedContext(request: request, effectiveAuth: effectiveAuth, variables: variables, inheritedHeaders: inheritedHeaders)
         let headerLiteral = jsObjectLiteral(ctx.headers)
         let methodCall: String
         switch request.method {
@@ -219,13 +240,13 @@ public enum APICodeGenerator {
         return lines
     }
 
-    private static func generatePlaywrightTSSnippet(request: APIRequestItem, effectiveAuth: APIAuthConfig, variables: [String: String]) -> String {
-        let lines = generatePlaywrightTSBodyLines(request: request, effectiveAuth: effectiveAuth, variables: variables)
+    private static func generatePlaywrightTSSnippet(request: APIRequestItem, effectiveAuth: APIAuthConfig, variables: [String: String], inheritedHeaders: [APIKeyValueItem] = []) -> String {
+        let lines = generatePlaywrightTSBodyLines(request: request, effectiveAuth: effectiveAuth, variables: variables, inheritedHeaders: inheritedHeaders)
         return "test('\(escapeSQ(request.name))', async ({ request }) => {\n" + lines.map { "  \($0)" }.joined(separator: "\n") + "\n});"
     }
 
-    private static func generatePlaywrightTSBodyLines(request: APIRequestItem, effectiveAuth: APIAuthConfig, variables: [String: String]) -> [String] {
-        let ctx = resolvedContext(request: request, effectiveAuth: effectiveAuth, variables: variables)
+    private static func generatePlaywrightTSBodyLines(request: APIRequestItem, effectiveAuth: APIAuthConfig, variables: [String: String], inheritedHeaders: [APIKeyValueItem] = []) -> [String] {
+        let ctx = resolvedContext(request: request, effectiveAuth: effectiveAuth, variables: variables, inheritedHeaders: inheritedHeaders)
         let pwMethod = request.method.rawValue.lowercased()
         var opts: [String] = []
         if !ctx.headers.isEmpty {
@@ -252,13 +273,13 @@ public enum APICodeGenerator {
         return lines
     }
 
-    private static func generatePlaywrightPythonSnippet(request: APIRequestItem, effectiveAuth: APIAuthConfig, variables: [String: String]) -> String {
-        let lines = generatePlaywrightPythonBodyLines(request: request, effectiveAuth: effectiveAuth, variables: variables)
+    private static func generatePlaywrightPythonSnippet(request: APIRequestItem, effectiveAuth: APIAuthConfig, variables: [String: String], inheritedHeaders: [APIKeyValueItem] = []) -> String {
+        let lines = generatePlaywrightPythonBodyLines(request: request, effectiveAuth: effectiveAuth, variables: variables, inheritedHeaders: inheritedHeaders)
         return "def test_\(slugify(request.name))(api_request_context: APIRequestContext):\n" + lines.map { "    \($0)" }.joined(separator: "\n")
     }
 
-    private static func generatePlaywrightPythonBodyLines(request: APIRequestItem, effectiveAuth: APIAuthConfig, variables: [String: String]) -> [String] {
-        let ctx = resolvedContext(request: request, effectiveAuth: effectiveAuth, variables: variables)
+    private static func generatePlaywrightPythonBodyLines(request: APIRequestItem, effectiveAuth: APIAuthConfig, variables: [String: String], inheritedHeaders: [APIKeyValueItem] = []) -> [String] {
+        let ctx = resolvedContext(request: request, effectiveAuth: effectiveAuth, variables: variables, inheritedHeaders: inheritedHeaders)
         let pwMethod = request.method.rawValue.lowercased()
         var args: [String] = ["\"\(escapeDQ(ctx.url))\""]
         if !ctx.headers.isEmpty {

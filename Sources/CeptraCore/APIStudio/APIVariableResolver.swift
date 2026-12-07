@@ -168,18 +168,20 @@ public enum APIVariableResolver {
         return names
     }
 
-    /// Scans URL, enabled query params, enabled headers, effective auth fields, body, and enabled assertions
-    /// to return all distinct `{{variable}}` names referenced by `request`.
+    /// Scans URL, enabled query params, effective headers (inherited + request), effective auth fields,
+    /// body, and enabled assertions to return all distinct `{{variable}}` names referenced by `request`.
     public static func referencedVariableNames(
         in request: APIRequestItem,
-        effectiveAuth: APIAuthConfig
+        effectiveAuth: APIAuthConfig,
+        inheritedHeaders: [APIKeyValueItem] = []
     ) -> [String] {
         var templates: [String] = [request.url]
         for q in request.queryParams where q.isEnabled {
             templates.append(q.key)
             templates.append(q.value)
         }
-        for h in request.headers where h.isEnabled {
+        let mergedHeaders = APICollection.mergeHeaderLayers([inheritedHeaders, request.headers])
+        for h in mergedHeaders where h.isEnabled {
             templates.append(h.key)
             templates.append(h.value)
         }
@@ -239,7 +241,12 @@ public enum APIVariableResolver {
         let merged = mergedVariables(collection: collection, environment: environment, runtimeOverrides: runtimeOverrides)
         let referencedList: [String]
         if let request {
-            referencedList = referencedVariableNames(in: request, effectiveAuth: effectiveAuth ?? request.auth)
+            let inheritedHdrs = collection?.inheritedEffectiveHeaders(forRequestID: request.id) ?? []
+            referencedList = referencedVariableNames(
+                in: request,
+                effectiveAuth: effectiveAuth ?? request.auth,
+                inheritedHeaders: inheritedHdrs
+            )
         } else {
             referencedList = []
         }

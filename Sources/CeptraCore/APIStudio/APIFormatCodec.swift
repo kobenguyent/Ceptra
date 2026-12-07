@@ -128,6 +128,7 @@ public enum APIFormatCodec {
             ?? "Postman Collection"
         let desc = extractPostmanDescription(info["description"])
         let auth = parsePostmanAuth(dict["auth"] as? [String: Any], defaultKind: .none)
+        let colHeaders = parsePostmanHeaders(dict["x-ceptra-headers"] as? [[String: Any]] ?? dict["header"] as? [[String: Any]] ?? [])
         let variables = parsePostmanVariables(dict["variable"] as? [[String: Any]] ?? [])
         let (colPreScript, colPostScript) = parsePostmanEvents(dict["event"] as? [[String: Any]] ?? [])
 
@@ -147,6 +148,7 @@ public enum APIFormatCodec {
             description: desc,
             sourceFormat: .postmanV21,
             auth: auth,
+            headers: colHeaders,
             variables: variables,
             preRequestScript: colPreScript,
             postResponseScript: colPostScript,
@@ -154,6 +156,16 @@ public enum APIFormatCodec {
             requests: requests
         )
         return APIImportOutcome(detectedFormat: .postmanV21, collections: [collection])
+    }
+
+    private static func parsePostmanHeaders(_ rawHeaders: [[String: Any]]) -> [APIKeyValueItem] {
+        rawHeaders.compactMap { h in
+            let k = (h["key"] as? String) ?? ""
+            let v = (h["value"] as? String) ?? ""
+            guard !k.isEmpty || !v.isEmpty else { return nil }
+            let disabled = (h["disabled"] as? Bool) ?? false
+            return APIKeyValueItem(key: k, value: v, description: extractPostmanDescription(h["description"]), isEnabled: !disabled)
+        }
     }
 
     private static func parsePostmanEvents(_ events: [[String: Any]]) -> (preRequest: String, postResponse: String) {
@@ -181,6 +193,7 @@ public enum APIFormatCodec {
         let name = nonEmpty(dict["name"] as? String) ?? "Folder"
         let desc = extractPostmanDescription(dict["description"])
         let auth = parsePostmanAuth(dict["auth"] as? [String: Any], defaultKind: .inherit)
+        let folderHeaders = parsePostmanHeaders(dict["x-ceptra-headers"] as? [[String: Any]] ?? dict["header"] as? [[String: Any]] ?? [])
         let (preScript, testScript) = parsePostmanEvents(dict["event"] as? [[String: Any]] ?? [])
         var subFolders: [APIFolder] = []
         var subRequests: [APIRequestItem] = []
@@ -195,6 +208,7 @@ public enum APIFormatCodec {
             name: name,
             description: desc,
             auth: auth,
+            headers: folderHeaders,
             preRequestScript: preScript,
             postResponseScript: testScript,
             folders: subFolders,
@@ -1328,12 +1342,22 @@ public enum APIFormatCodec {
             return events
         }
 
+        func serializeHeaderItems(_ items: [APIKeyValueItem]) -> [[String: Any]] {
+            items.map { h -> [String: Any] in
+                var d: [String: Any] = ["key": h.key, "value": h.value]
+                if !h.description.isEmpty { d["description"] = h.description }
+                if !h.isEnabled { d["disabled"] = true }
+                return d
+            }
+        }
+
         func serializeFolder(_ folder: APIFolder) -> [String: Any] {
             var children: [[String: Any]] = folder.folders.map(serializeFolder)
             children.append(contentsOf: folder.requests.map(serializeRequestItem))
             var out: [String: Any] = ["name": folder.name, "item": children]
             if !folder.description.isEmpty { out["description"] = folder.description }
             if let authObj = serializeAuth(folder.auth) { out["auth"] = authObj }
+            if !folder.headers.isEmpty { out["x-ceptra-headers"] = serializeHeaderItems(folder.headers) }
             let folderEvents = serializeEvents(pre: folder.preRequestScript, post: folder.postResponseScript)
             if !folderEvents.isEmpty { out["event"] = folderEvents }
             return out
@@ -1353,6 +1377,9 @@ public enum APIFormatCodec {
         ]
         if let authObj = serializeAuth(collection.auth) {
             root["auth"] = authObj
+        }
+        if !collection.headers.isEmpty {
+            root["x-ceptra-headers"] = serializeHeaderItems(collection.headers)
         }
         let colEvents = serializeEvents(pre: collection.preRequestScript, post: collection.postResponseScript)
         if !colEvents.isEmpty {
@@ -1493,9 +1520,12 @@ public enum APIFormatCodec {
         }
 
         var sortCounter: Double = 0
-        func appendRequest(_ req: APIRequestItem, parentID: String, effectiveAuth: APIAuthConfig) {
+        func appendRequest(_ req: APIRequestItem, parentID: String, effectiveAuth: APIAuthConfig, inheritedHeaders: [APIKeyValueItem]) {
             sortCounter += 100
             let rid = "req_\(req.id.uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
+            let mergedEnabled = APICollection.mergeHeaderLayers([inheritedHeaders, req.headers])
+            let disabledOwn = req.headers.filter { !$0.isEnabled }
+            let exportedHeaders = mergedEnabled + disabledOwn
             resources.append([
                 "_id": rid,
                 "_type": "request",
@@ -1505,17 +1535,18 @@ public enum APIFormatCodec {
                 "method": req.method.rawValue,
                 "url": req.url,
                 "parameters": req.queryParams.map { ["name": $0.key, "value": $0.value, "disabled": !$0.isEnabled] },
-                "headers": req.headers.map { ["name": $0.key, "value": $0.value, "disabled": !$0.isEnabled] },
+                "headers": exportedHeaders.map { ["name": $0.key, "value": $0.value, "disabled": !$0.isEnabled] },
                 "authentication": insomniaAuth(effectiveAuth),
                 "body": insomniaBody(req.body),
                 "metaSortKey": sortCounter
             ])
         }
 
-        func appendFolder(_ folder: APIFolder, parentID: String, inheritedAuth: APIAuthConfig) {
+        func appendFolder(_ folder: APIFolder, parentID: String, inheritedAuth: APIAuthConfig, inheritedHeaders: [APIKeyValueItem]) {
             sortCounter += 100
             let fid = "fld_\(folder.id.uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
             let resolvedAuth = folder.auth.kind == .inherit ? inheritedAuth : folder.auth
+            let resolvedHeaders = APICollection.mergeHeaderLayers([inheritedHeaders, folder.headers])
             resources.append([
                 "_id": fid,
                 "_type": "request_group",
@@ -1524,19 +1555,20 @@ public enum APIFormatCodec {
                 "description": folder.description,
                 "metaSortKey": sortCounter
             ])
-            for sub in folder.folders { appendFolder(sub, parentID: fid, inheritedAuth: resolvedAuth) }
+            for sub in folder.folders { appendFolder(sub, parentID: fid, inheritedAuth: resolvedAuth, inheritedHeaders: resolvedHeaders) }
             for req in folder.requests {
                 let reqAuth = req.auth.kind == .inherit ? resolvedAuth : req.auth
-                appendRequest(req, parentID: fid, effectiveAuth: reqAuth)
+                appendRequest(req, parentID: fid, effectiveAuth: reqAuth, inheritedHeaders: resolvedHeaders)
             }
         }
 
         if let collection {
             let baseAuth = collection.auth.kind == .inherit ? APIAuthConfig.none : collection.auth
-            for folder in collection.folders { appendFolder(folder, parentID: wsID, inheritedAuth: baseAuth) }
+            let baseHeaders = APICollection.mergeHeaderLayers([collection.headers])
+            for folder in collection.folders { appendFolder(folder, parentID: wsID, inheritedAuth: baseAuth, inheritedHeaders: baseHeaders) }
             for req in collection.requests {
                 let reqAuth = req.auth.kind == .inherit ? baseAuth : req.auth
-                appendRequest(req, parentID: wsID, effectiveAuth: reqAuth)
+                appendRequest(req, parentID: wsID, effectiveAuth: reqAuth, inheritedHeaders: baseHeaders)
             }
         }
 
@@ -1562,20 +1594,25 @@ public enum APIFormatCodec {
             let title = entry.folderPath.isEmpty ? req.name : "\(entry.folderPath) / \(req.name)"
             lines.append("### \(title)")
             lines.append("\(req.method.rawValue) \(composeRawURL(baseURL: req.url, queryParams: req.queryParams))")
-            for h in req.headers where h.isEnabled && !h.key.isEmpty {
+            let effectiveHeaders = collection.effectiveHeaders(forRequestID: req.id)
+            for h in effectiveHeaders where h.isEnabled && !h.key.isEmpty {
                 lines.append("\(h.key): \(h.value)")
             }
             switch entry.effectiveAuth.kind {
             case .bearer where !entry.effectiveAuth.bearerToken.isEmpty:
-                lines.append("Authorization: Bearer \(entry.effectiveAuth.bearerToken)")
+                if !effectiveHeaders.contains(where: { $0.key.lowercased() == "authorization" }) {
+                    lines.append("Authorization: Bearer \(entry.effectiveAuth.bearerToken)")
+                }
             case .apiKey where entry.effectiveAuth.apiKeyIn == .header && !entry.effectiveAuth.apiKeyName.isEmpty:
-                lines.append("\(entry.effectiveAuth.apiKeyName): \(entry.effectiveAuth.apiKeyValue)")
+                if !effectiveHeaders.contains(where: { $0.key.caseInsensitiveCompare(entry.effectiveAuth.apiKeyName) == .orderedSame }) {
+                    lines.append("\(entry.effectiveAuth.apiKeyName): \(entry.effectiveAuth.apiKeyValue)")
+                }
             default:
                 break
             }
             switch req.body.mode {
             case .json:
-                if !req.headers.contains(where: { $0.key.lowercased() == "content-type" }) {
+                if !effectiveHeaders.contains(where: { $0.key.lowercased() == "content-type" }) {
                     lines.append("Content-Type: application/json")
                 }
                 lines.append("")
@@ -1584,7 +1621,7 @@ public enum APIFormatCodec {
                 lines.append("")
                 lines.append(req.body.rawText)
             case .formURLEncoded:
-                if !req.headers.contains(where: { $0.key.lowercased() == "content-type" }) {
+                if !effectiveHeaders.contains(where: { $0.key.lowercased() == "content-type" }) {
                     lines.append("Content-Type: application/x-www-form-urlencoded")
                 }
                 lines.append("")
