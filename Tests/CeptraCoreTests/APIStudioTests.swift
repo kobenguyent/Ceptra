@@ -1395,4 +1395,164 @@ final class APIStudioTests: XCTestCase {
         XCTAssertEqual(replaced.environments.first?.id, pinnedEnvID)
         XCTAssertEqual(replaced.environments.first?.variables.map(\.key), ["onlyKey"])
     }
+
+    // MARK: - 13. Bulk Edit Codec & Key-Value Tokenization
+
+    func testBulkEditCodecAndKeyValueTokenization() throws {
+        // 1. Headers round-trip (`Key: Value`), URL values containing `://`, `//` disabled rows, case-insensitive metadata preservation
+        let authHeaderID = UUID()
+        let disabledHeaderID = UUID()
+        let existingHeaders = [
+            APIKeyValueItem(id: authHeaderID, key: "Authorization", value: "Bearer old", description: "Auth token", isEnabled: true, isSecret: true),
+            APIKeyValueItem(id: disabledHeaderID, key: "X-Debug", value: "1", description: "Verbose mode", isEnabled: false)
+        ]
+
+        let serializedHeaders = APIKeyValueBulkCodec.serialize(existingHeaders, delimiter: .colon)
+        XCTAssertEqual(serializedHeaders, "Authorization: Bearer old\n// X-Debug: 1")
+
+        let headerInput = """
+        // Pure prose comment without delimiter
+        # Multi word note: ignored
+        authorization: Bearer {{token}}
+        X-Callback-URL: https://example.com:8443/hook?a=1&b=2
+        // x-debug: 2
+        # X-Legacy: off
+        """
+        let parsedHeaders = APIKeyValueBulkCodec.parseKeyValueItems(
+            headerInput,
+            existing: existingHeaders,
+            delimiter: .colon,
+            caseInsensitiveMatch: true
+        )
+        XCTAssertEqual(parsedHeaders.count, 4)
+        XCTAssertEqual(parsedHeaders[0].id, authHeaderID)
+        XCTAssertEqual(parsedHeaders[0].value, "Bearer {{token}}")
+        XCTAssertEqual(parsedHeaders[0].description, "Auth token")
+        XCTAssertTrue(parsedHeaders[0].isSecret)
+        XCTAssertTrue(parsedHeaders[0].isEnabled)
+        XCTAssertEqual(parsedHeaders[1].key, "X-Callback-URL")
+        XCTAssertEqual(parsedHeaders[1].value, "https://example.com:8443/hook?a=1&b=2")
+        XCTAssertEqual(parsedHeaders[2].id, disabledHeaderID)
+        XCTAssertEqual(parsedHeaders[2].value, "2")
+        XCTAssertEqual(parsedHeaders[2].description, "Verbose mode")
+        XCTAssertFalse(parsedHeaders[2].isEnabled)
+        XCTAssertEqual(parsedHeaders[3].key, "X-Legacy")
+        XCTAssertEqual(parsedHeaders[3].value, "off")
+        XCTAssertFalse(parsedHeaders[3].isEnabled)
+
+        // 2. Environments (`.env`, `export`, single/double quotes, Postman `key:value`, disabled `#` vs prose, all 3 target modes, secret preservation & auto-detection)
+        let baseURLID = UUID()
+        let secretID = UUID()
+        let existingEnvVars = [
+            APIEnvironmentVariable(id: baseURLID, key: "BASE_URL", initialValue: "https://init.example.com", currentValue: "https://local.example.com", isEnabled: true, isSecret: false),
+            APIEnvironmentVariable(id: secretID, key: "EXISTING_KEY", initialValue: "", currentValue: "old-secret", isEnabled: true, isSecret: true)
+        ]
+
+        XCTAssertEqual(
+            APIKeyValueBulkCodec.serialize(existingEnvVars, target: .both),
+            "BASE_URL=https://local.example.com\nEXISTING_KEY=old-secret"
+        )
+        XCTAssertEqual(
+            APIKeyValueBulkCodec.serialize(existingEnvVars, target: .initialOnly),
+            "BASE_URL=https://init.example.com\nEXISTING_KEY="
+        )
+
+        let envInput = """
+        # Production environment file
+        # Some human comment: skip me
+        export BASE_URL="https://api.example.com:8080/v2"
+        EXISTING_KEY='rotated-secret'
+        API_TOKEN="brand-new-token"
+        callback: https://hooks.example.com/cb?foo=1
+        # DEBUG=true
+        """
+
+        // `.both` updates initial & current for non-secrets, keeps existing secret's initialValue untouched, and auto-marks new secret keys
+        let parsedBoth = APIKeyValueBulkCodec.parseEnvironmentVariables(envInput, existing: existingEnvVars, target: .both)
+        XCTAssertEqual(parsedBoth.count, 5)
+        XCTAssertEqual(parsedBoth[0].id, baseURLID)
+        XCTAssertEqual(parsedBoth[0].initialValue, "https://api.example.com:8080/v2")
+        XCTAssertEqual(parsedBoth[0].currentValue, "https://api.example.com:8080/v2")
+        XCTAssertEqual(parsedBoth[1].id, secretID)
+        XCTAssertTrue(parsedBoth[1].isSecret)
+        XCTAssertEqual(parsedBoth[1].initialValue, "")
+        XCTAssertEqual(parsedBoth[1].currentValue, "rotated-secret")
+        XCTAssertEqual(parsedBoth[2].key, "API_TOKEN")
+        XCTAssertTrue(parsedBoth[2].isSecret)
+        XCTAssertEqual(parsedBoth[2].initialValue, "")
+        XCTAssertEqual(parsedBoth[2].currentValue, "brand-new-token")
+        XCTAssertEqual(parsedBoth[3].key, "callback")
+        XCTAssertEqual(parsedBoth[3].effectiveValue, "https://hooks.example.com/cb?foo=1")
+        XCTAssertEqual(parsedBoth[4].key, "DEBUG")
+        XCTAssertFalse(parsedBoth[4].isEnabled)
+
+        // `.currentOnly` leaves `initialValue` unchanged on existing vars and empty on new vars
+        let parsedCurrent = APIKeyValueBulkCodec.parseEnvironmentVariables(
+            "BASE_URL=https://override.local\nREGION=eu-west-1",
+            existing: existingEnvVars,
+            target: .currentOnly
+        )
+        XCTAssertEqual(parsedCurrent[0].initialValue, "https://init.example.com")
+        XCTAssertEqual(parsedCurrent[0].currentValue, "https://override.local")
+        XCTAssertEqual(parsedCurrent[1].initialValue, "")
+        XCTAssertEqual(parsedCurrent[1].currentValue, "eu-west-1")
+
+        // `.initialOnly` leaves `currentValue` unchanged on existing vars
+        let parsedInitial = APIKeyValueBulkCodec.parseEnvironmentVariables(
+            "BASE_URL=https://shared.example.com",
+            existing: existingEnvVars,
+            target: .initialOnly
+        )
+        XCTAssertEqual(parsedInitial[0].initialValue, "https://shared.example.com")
+        XCTAssertEqual(parsedInitial[0].currentValue, "https://local.example.com")
+
+        // 3. Query params: single-line raw query string paste + duplicate keys matching distinct existing IDs
+        let tag1ID = UUID()
+        let tag2ID = UUID()
+        let existingParams = [
+            APIKeyValueItem(id: tag1ID, key: "tag", value: "alpha"),
+            APIKeyValueItem(id: tag2ID, key: "tag", value: "beta")
+        ]
+        let parsedQuery = APIKeyValueBulkCodec.parseKeyValueItems(
+            "?tag=one&tag=two&q=hello%20world&flag",
+            existing: existingParams,
+            delimiter: .equals,
+            allowQueryString: true
+        )
+        XCTAssertEqual(parsedQuery.count, 4)
+        XCTAssertEqual(parsedQuery[0].id, tag1ID)
+        XCTAssertEqual(parsedQuery[0].value, "one")
+        XCTAssertEqual(parsedQuery[1].id, tag2ID)
+        XCTAssertEqual(parsedQuery[1].value, "two")
+        XCTAssertEqual(parsedQuery[2].key, "q")
+        XCTAssertEqual(parsedQuery[2].value, "hello world")
+        XCTAssertEqual(parsedQuery[3].key, "flag")
+        XCTAssertEqual(parsedQuery[3].value, "")
+
+        // 4. Multipart form-data preserves attached `filePath` by key
+        let fileItemID = UUID()
+        let existingMultipart = [
+            APIKeyValueItem(id: fileItemID, key: "avatar", value: "photo.png", filePath: "/tmp/photo.png")
+        ]
+        let parsedMultipart = APIKeyValueBulkCodec.parseKeyValueItems(
+            "avatar=photo.png\ncaption=Profile",
+            existing: existingMultipart,
+            delimiter: .equals
+        )
+        XCTAssertEqual(parsedMultipart[0].id, fileItemID)
+        XCTAssertEqual(parsedMultipart[0].filePath, "/tmp/photo.png")
+        XCTAssertNil(parsedMultipart[1].filePath)
+
+        // 5. Key-value syntax tokenization produces keyword (`export`), property (keys), and comment (`#` / `//`) spans
+        let sample = """
+        export API_KEY=secret
+        Authorization: Bearer 123
+        # disabled=1
+        // X-Off: true
+        """
+        let spans = CodeSnapshotEngine.tokenize(code: sample, language: APICodeLanguage.keyvalue.tokenizerLanguage)
+        XCTAssertTrue(spans.contains(where: { $0.kind == .keyword }))
+        XCTAssertTrue(spans.contains(where: { $0.kind == .property }))
+        XCTAssertEqual(spans.filter({ $0.kind == .comment }).count, 2)
+    }
 }

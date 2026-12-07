@@ -1509,17 +1509,21 @@ struct APIStudioView: View {
     private func requestEditorContent(for request: APIRequestItem, in collection: APICollection) -> some View {
         switch activeRequestTab {
         case .params:
-            keyValueEditor(
+            APIKeyValueEditorView(
+                contextID: "\(request.id.uuidString)-params",
                 items: request.queryParams,
                 keyPlaceholder: "Parameter",
                 valuePlaceholder: "Value or {{variable}}",
-                addLabel: "Add Query Param"
+                addLabel: "Add Query Param",
+                delimiter: .equals,
+                allowQueryString: true
             ) { updated in
                 var r = request; r.queryParams = updated; appState.updateAPIRequest(r)
             }
 
         case .headers:
             APIHeadersEditorView(
+                contextID: request.id.uuidString,
                 headers: request.headers,
                 inheritedHeaders: collection.inheritedHeaders(forRequestID: request.id),
                 addLabel: "Add Header"
@@ -1551,88 +1555,6 @@ struct APIStudioView: View {
 
         case .scripts:
             scriptsEditor(for: request, in: collection)
-        }
-    }
-
-    private func keyValueEditor(
-        items: [APIKeyValueItem],
-        keyPlaceholder: String,
-        valuePlaceholder: String,
-        addLabel: String,
-        allowFilePath: Bool = false,
-        onChange: @escaping ([APIKeyValueItem]) -> Void
-    ) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
-                    HStack(spacing: 6) {
-                        Toggle("", isOn: Binding(
-                            get: { item.isEnabled },
-                            set: { var copy = items; copy[idx].isEnabled = $0; onChange(copy) }
-                        ))
-                        .toggleStyle(.checkbox)
-                        .labelsHidden()
-
-                        TextField(keyPlaceholder, text: Binding(
-                            get: { item.key },
-                            set: { var copy = items; copy[idx].key = $0; onChange(copy) }
-                        ))
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12, design: .monospaced))
-
-                        TextField(valuePlaceholder, text: Binding(
-                            get: { item.value },
-                            set: { var copy = items; copy[idx].value = $0; onChange(copy) }
-                        ))
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12, design: .monospaced))
-
-                        if allowFilePath {
-                            Button {
-                                let panel = NSOpenPanel()
-                                panel.canChooseFiles = true
-                                panel.canChooseDirectories = false
-                                if panel.runModal() == .OK, let url = panel.url {
-                                    var copy = items
-                                    copy[idx].filePath = url.path
-                                    copy[idx].value = url.lastPathComponent
-                                    onChange(copy)
-                                }
-                            } label: {
-                                Image(systemName: item.filePath != nil ? "doc.fill" : "paperclip")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(item.filePath != nil ? CeptraTheme.accent : CeptraTheme.textSecondary)
-                            }
-                            .buttonStyle(.plain)
-                            .help(item.filePath ?? "Attach File")
-                        }
-
-                        Button {
-                            var copy = items
-                            copy.remove(at: idx)
-                            onChange(copy)
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.system(size: 11))
-                                .foregroundStyle(CeptraTheme.textMuted)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                Button {
-                    var copy = items
-                    copy.append(APIKeyValueItem())
-                    onChange(copy)
-                } label: {
-                    Label(addLabel, systemImage: "plus")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(CeptraTheme.accent)
-                }
-                .buttonStyle(.plain)
-                .padding(.top, 4)
-            }
-            .padding(12)
         }
     }
 
@@ -1752,21 +1674,26 @@ struct APIStudioView: View {
                 .padding([.horizontal, .bottom], 12)
 
             case .formURLEncoded:
-                keyValueEditor(
+                APIKeyValueEditorView(
+                    contextID: "\(request.id.uuidString)-form",
                     items: request.body.formItems,
                     keyPlaceholder: "Field",
                     valuePlaceholder: "Value",
-                    addLabel: "Add Form Field"
+                    addLabel: "Add Form Field",
+                    delimiter: .equals,
+                    allowQueryString: true
                 ) { updated in
                     var r = request; r.body.formItems = updated; appState.updateAPIRequest(r)
                 }
 
             case .multipartFormData:
-                keyValueEditor(
+                APIKeyValueEditorView(
+                    contextID: "\(request.id.uuidString)-multipart",
                     items: request.body.formItems,
                     keyPlaceholder: "Field",
                     valuePlaceholder: "Value or attach file",
                     addLabel: "Add Multipart Field",
+                    delimiter: .equals,
                     allowFilePath: true
                 ) { updated in
                     var r = request; r.body.formItems = updated; appState.updateAPIRequest(r)
@@ -2831,6 +2758,10 @@ struct APIEnvironmentManagerSheet: View {
     @State private var selectedEnvID: UUID?
     @State private var revealedSecretIDs: Set<UUID> = []
     @State private var redactSecretsOnExport: Bool = true
+    @State private var isBulkMode: Bool = false
+    @State private var bulkText: String = ""
+    @State private var bulkIsDirty: Bool = false
+    @State private var bulkTarget: APIEnvBulkEditTarget = .both
 
     private var selectedEnv: APIEnvironment? {
         if let id = selectedEnvID, let found = appState.apiEnvironments.first(where: { $0.id == id }) {
@@ -2846,14 +2777,22 @@ struct APIEnvironmentManagerSheet: View {
                     .font(.system(size: 13.5, weight: .semibold))
                 Spacer()
                 Button("Import Environment…") {
+                    if isBulkMode && bulkIsDirty, let env = selectedEnv {
+                        commitBulkEdit(for: env)
+                    }
                     dismiss()
                     DispatchQueue.main.async {
                         appState.presentImportAPIFilePanel()
                     }
                 }
                 .controlSize(.small)
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.escape, modifiers: [])
+                Button("Done") {
+                    if isBulkMode && bulkIsDirty, let env = selectedEnv {
+                        commitBulkEdit(for: env)
+                    }
+                    dismiss()
+                }
+                .keyboardShortcut(.escape, modifiers: [])
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
@@ -2935,7 +2874,8 @@ struct APIEnvironmentManagerSheet: View {
                             Menu("Export") {
                                 ForEach(APIExportEnvironmentFormat.allCases) { fmt in
                                     Button(fmt.rawValue) {
-                                        appState.exportAPIEnvironment(env, format: fmt, redactSecrets: redactSecretsOnExport)
+                                        let targetEnv = (isBulkMode && bulkIsDirty) ? commitBulkEdit(for: env) : env
+                                        appState.exportAPIEnvironment(targetEnv, format: fmt, redactSecrets: redactSecretsOnExport)
                                     }
                                 }
                             }
@@ -2943,14 +2883,36 @@ struct APIEnvironmentManagerSheet: View {
                         }
                         .padding(12)
 
-                        HStack {
-                            Toggle("Redact secret values when exporting", isOn: $redactSecretsOnExport)
+                        HStack(spacing: 8) {
+                            Toggle("Redact secrets on export", isOn: $redactSecretsOnExport)
                                 .toggleStyle(.checkbox)
-                                .font(.system(size: 11.5))
-                            Spacer()
-                            Text("Current Value overrides Initial Value locally during runs")
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(CeptraTheme.textMuted)
+                                .font(.system(size: 11))
+
+                            if !isBulkMode && !env.variables.isEmpty {
+                                envBatchActionsMenu(for: env)
+                            }
+
+                            Spacer(minLength: 6)
+
+                            Picker("", selection: Binding<Bool>(
+                                get: { isBulkMode },
+                                set: { enteringBulk in
+                                    if enteringBulk {
+                                        bulkText = APIKeyValueBulkCodec.serialize(env.variables, target: bulkTarget)
+                                        bulkIsDirty = false
+                                        isBulkMode = true
+                                    } else {
+                                        if bulkIsDirty { commitBulkEdit(for: env) }
+                                        isBulkMode = false
+                                    }
+                                }
+                            )) {
+                                Text("Key-Value").tag(false)
+                                Text("Bulk Edit").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 156)
                         }
                         .padding(.horizontal, 12)
                         .padding(.bottom, 8)
@@ -2958,117 +2920,195 @@ struct APIEnvironmentManagerSheet: View {
                             Rectangle().fill(CeptraTheme.border).frame(height: 1)
                         }
 
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 6) {
-                                    Text("").frame(width: 20)
-                                    Text("KEY").frame(maxWidth: .infinity, alignment: .leading)
-                                    Text("INITIAL (SHARED)").frame(maxWidth: .infinity, alignment: .leading)
-                                    Text("CURRENT (LOCAL)").frame(maxWidth: .infinity, alignment: .leading)
-                                    Text("").frame(width: 56)
+                        if isBulkMode {
+                            let preview = APIKeyValueBulkCodec.parseEnvironmentVariables(
+                                bulkText,
+                                existing: env.variables,
+                                target: bulkTarget
+                            )
+                            let enabledCount = preview.filter(\.isEnabled).count
+                            let disabledCount = preview.count - enabledCount
+
+                            VStack(spacing: 6) {
+                                HStack(spacing: 8) {
+                                    Text("Target:")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(CeptraTheme.textSecondary)
+
+                                    Picker("", selection: $bulkTarget) {
+                                        ForEach(APIEnvBulkEditTarget.allCases) { target in
+                                            Text(target.rawValue).tag(target)
+                                        }
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .labelsHidden()
+                                    .frame(maxWidth: 300)
+
+                                    Text("\(enabledCount) active\(disabledCount > 0 ? " · \(disabledCount) disabled" : "")")
+                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(CeptraTheme.cyan)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(CeptraTheme.cyan.opacity(0.12), in: Capsule())
+
+                                    Spacer(minLength: 6)
+
+                                    if bulkIsDirty {
+                                        Button("Reset") {
+                                            bulkText = APIKeyValueBulkCodec.serialize(env.variables, target: bulkTarget)
+                                            bulkIsDirty = false
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                    }
+
+                                    Button("Apply") {
+                                        commitBulkEdit(for: env)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(CeptraTheme.accent)
+                                    .controlSize(.mini)
+                                    .disabled(!bulkIsDirty)
                                 }
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(CeptraTheme.textMuted)
 
-                                ForEach(Array(env.variables.enumerated()), id: \.element.id) { idx, v in
-                                    let isMasked = v.isSecret && !revealedSecretIDs.contains(v.id)
+                                HStack(spacing: 6) {
+                                    Text("Supports .env (KEY=value, export KEY=\"val\"), Postman key:value, and # or // for disabled rows.")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(CeptraTheme.textMuted)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Spacer()
+                                    if env.variables.contains(where: \.isSecret) {
+                                        Label("Secrets shown in plain text · lock flags preserved", systemImage: "lock.trianglebadge.exclamationmark")
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(CeptraTheme.accentWarm)
+                                    }
+                                }
+
+                                APISyntaxCodeEditor(
+                                    text: Binding(
+                                        get: { bulkText },
+                                        set: { bulkText = $0; bulkIsDirty = true }
+                                    ),
+                                    language: .keyvalue,
+                                    placeholder: "BASE_URL=https://api.example.com\nexport API_KEY=\"your-token\"\n# DEBUG=true",
+                                    fontSize: 12
+                                )
+                            }
+                            .padding(12)
+                        } else {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 6) {
                                     HStack(spacing: 6) {
-                                        Toggle("", isOn: Binding(
-                                            get: { v.isEnabled },
-                                            set: { var copy = env; copy.variables[idx].isEnabled = $0; appState.updateAPIEnvironment(copy) }
-                                        ))
-                                        .toggleStyle(.checkbox)
-                                        .labelsHidden()
+                                        Text("").frame(width: 20)
+                                        Text("KEY").frame(maxWidth: .infinity, alignment: .leading)
+                                        Text("INITIAL (SHARED)").frame(maxWidth: .infinity, alignment: .leading)
+                                        Text("CURRENT (LOCAL)").frame(maxWidth: .infinity, alignment: .leading)
+                                        Text("").frame(width: 56)
+                                    }
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(CeptraTheme.textMuted)
 
-                                        TextField("key", text: Binding(
-                                            get: { v.key },
-                                            set: { var copy = env; copy.variables[idx].key = $0; appState.updateAPIEnvironment(copy) }
-                                        ))
-                                        .textFieldStyle(.roundedBorder)
-                                        .font(.system(size: 11.5, design: .monospaced))
+                                    ForEach(Array(env.variables.enumerated()), id: \.element.id) { idx, v in
+                                        let isMasked = v.isSecret && !revealedSecretIDs.contains(v.id)
+                                        HStack(spacing: 6) {
+                                            Toggle("", isOn: Binding(
+                                                get: { v.isEnabled },
+                                                set: { var copy = env; copy.variables[idx].isEnabled = $0; appState.updateAPIEnvironment(copy) }
+                                            ))
+                                            .toggleStyle(.checkbox)
+                                            .labelsHidden()
 
-                                        Group {
-                                            if isMasked {
-                                                SecureField("initial", text: Binding(
-                                                    get: { v.initialValue },
-                                                    set: { var copy = env; copy.variables[idx].initialValue = $0; appState.updateAPIEnvironment(copy) }
-                                                ))
-                                            } else {
-                                                TextField("initial", text: Binding(
-                                                    get: { v.initialValue },
-                                                    set: { var copy = env; copy.variables[idx].initialValue = $0; appState.updateAPIEnvironment(copy) }
-                                                ))
+                                            TextField("key", text: Binding(
+                                                get: { v.key },
+                                                set: { var copy = env; copy.variables[idx].key = $0; appState.updateAPIEnvironment(copy) }
+                                            ))
+                                            .textFieldStyle(.roundedBorder)
+                                            .font(.system(size: 11.5, design: .monospaced))
+
+                                            Group {
+                                                if isMasked {
+                                                    SecureField("initial", text: Binding(
+                                                        get: { v.initialValue },
+                                                        set: { var copy = env; copy.variables[idx].initialValue = $0; appState.updateAPIEnvironment(copy) }
+                                                    ))
+                                                } else {
+                                                    TextField("initial", text: Binding(
+                                                        get: { v.initialValue },
+                                                        set: { var copy = env; copy.variables[idx].initialValue = $0; appState.updateAPIEnvironment(copy) }
+                                                    ))
+                                                }
                                             }
-                                        }
-                                        .textFieldStyle(.roundedBorder)
-                                        .font(.system(size: 11.5, design: .monospaced))
+                                            .textFieldStyle(.roundedBorder)
+                                            .font(.system(size: 11.5, design: .monospaced))
 
-                                        Group {
-                                            if isMasked {
-                                                SecureField("current", text: Binding(
-                                                    get: { v.currentValue },
-                                                    set: { var copy = env; copy.variables[idx].currentValue = $0; appState.updateAPIEnvironment(copy) }
-                                                ))
-                                            } else {
-                                                TextField("current", text: Binding(
-                                                    get: { v.currentValue },
-                                                    set: { var copy = env; copy.variables[idx].currentValue = $0; appState.updateAPIEnvironment(copy) }
-                                                ))
+                                            Group {
+                                                if isMasked {
+                                                    SecureField("current", text: Binding(
+                                                        get: { v.currentValue },
+                                                        set: { var copy = env; copy.variables[idx].currentValue = $0; appState.updateAPIEnvironment(copy) }
+                                                    ))
+                                                } else {
+                                                    TextField("current", text: Binding(
+                                                        get: { v.currentValue },
+                                                        set: { var copy = env; copy.variables[idx].currentValue = $0; appState.updateAPIEnvironment(copy) }
+                                                    ))
+                                                }
                                             }
-                                        }
-                                        .textFieldStyle(.roundedBorder)
-                                        .font(.system(size: 11.5, design: .monospaced))
+                                            .textFieldStyle(.roundedBorder)
+                                            .font(.system(size: 11.5, design: .monospaced))
 
-                                        Button {
-                                            var copy = env
-                                            copy.variables[idx].isSecret.toggle()
-                                            appState.updateAPIEnvironment(copy)
-                                        } label: {
-                                            Image(systemName: v.isSecret ? "lock.fill" : "lock.open")
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(v.isSecret ? CeptraTheme.accentWarm : CeptraTheme.textMuted)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .help(v.isSecret ? "Marked as secret (click to unmark)" : "Mark as secret")
-
-                                        if v.isSecret {
                                             Button {
-                                                if revealedSecretIDs.contains(v.id) { revealedSecretIDs.remove(v.id) }
-                                                else { revealedSecretIDs.insert(v.id) }
+                                                var copy = env
+                                                copy.variables[idx].isSecret.toggle()
+                                                appState.updateAPIEnvironment(copy)
                                             } label: {
-                                                Image(systemName: isMasked ? "eye" : "eye.slash")
+                                                Image(systemName: v.isSecret ? "lock.fill" : "lock.open")
+                                                    .font(.system(size: 11))
+                                                    .foregroundStyle(v.isSecret ? CeptraTheme.accentWarm : CeptraTheme.textMuted)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help(v.isSecret ? "Marked as secret (click to unmark)" : "Mark as secret")
+
+                                            if v.isSecret {
+                                                Button {
+                                                    if revealedSecretIDs.contains(v.id) { revealedSecretIDs.remove(v.id) }
+                                                    else { revealedSecretIDs.insert(v.id) }
+                                                } label: {
+                                                    Image(systemName: isMasked ? "eye" : "eye.slash")
+                                                        .font(.system(size: 11))
+                                                        .foregroundStyle(CeptraTheme.textMuted)
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+
+                                            Button {
+                                                var copy = env
+                                                copy.variables.remove(at: idx)
+                                                appState.updateAPIEnvironment(copy)
+                                            } label: {
+                                                Image(systemName: "trash")
                                                     .font(.system(size: 11))
                                                     .foregroundStyle(CeptraTheme.textMuted)
                                             }
                                             .buttonStyle(.plain)
                                         }
-
-                                        Button {
-                                            var copy = env
-                                            copy.variables.remove(at: idx)
-                                            appState.updateAPIEnvironment(copy)
-                                        } label: {
-                                            Image(systemName: "trash")
-                                                .font(.system(size: 11))
-                                                .foregroundStyle(CeptraTheme.textMuted)
-                                        }
-                                        .buttonStyle(.plain)
                                     }
-                                }
 
-                                Button {
-                                    var copy = env
-                                    copy.variables.append(APIEnvironmentVariable())
-                                    appState.updateAPIEnvironment(copy)
-                                } label: {
-                                    Label("Add Variable", systemImage: "plus")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundStyle(CeptraTheme.accent)
+                                    Button {
+                                        var copy = env
+                                        copy.variables.append(APIEnvironmentVariable())
+                                        appState.updateAPIEnvironment(copy)
+                                    } label: {
+                                        Label("Add Variable", systemImage: "plus")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(CeptraTheme.accent)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .padding(.top, 4)
                                 }
-                                .buttonStyle(.plain)
-                                .padding(.top, 4)
+                                .padding(12)
                             }
-                            .padding(12)
                         }
                     }
                 } else {
@@ -3087,11 +3127,101 @@ struct APIEnvironmentManagerSheet: View {
                 }
             }
         }
-        .frame(minWidth: 780, minHeight: 460)
+        .frame(minWidth: 820, minHeight: 480)
         .background(CeptraTheme.canvasBG)
         .onAppear {
             selectedEnvID = appState.apiActiveEnvironmentID ?? appState.apiEnvironments.first?.id
         }
+        .onChange(of: selectedEnvID) { oldID, newID in
+            guard isBulkMode else { return }
+            if bulkIsDirty, let oldID, let prevEnv = appState.apiEnvironments.first(where: { $0.id == oldID }) {
+                commitBulkEdit(for: prevEnv)
+            }
+            if let newID, let nextEnv = appState.apiEnvironments.first(where: { $0.id == newID }) {
+                bulkText = APIKeyValueBulkCodec.serialize(nextEnv.variables, target: bulkTarget)
+            } else {
+                bulkText = ""
+            }
+            bulkIsDirty = false
+        }
+        .onChange(of: bulkTarget) { oldTarget, newTarget in
+            guard isBulkMode, let env = selectedEnv else { return }
+            if bulkIsDirty {
+                let parsed = APIKeyValueBulkCodec.parseEnvironmentVariables(bulkText, existing: env.variables, target: oldTarget)
+                var copy = env
+                copy.variables = parsed
+                appState.updateAPIEnvironment(copy)
+                bulkText = APIKeyValueBulkCodec.serialize(parsed, target: newTarget)
+            } else {
+                bulkText = APIKeyValueBulkCodec.serialize(env.variables, target: newTarget)
+            }
+            bulkIsDirty = false
+        }
+    }
+
+    private func envBatchActionsMenu(for env: APIEnvironment) -> some View {
+        Menu {
+            Button("Enable All") {
+                var copy = env
+                copy.variables = copy.variables.map { var c = $0; c.isEnabled = true; return c }
+                appState.updateAPIEnvironment(copy)
+            }
+            Button("Disable All") {
+                var copy = env
+                copy.variables = copy.variables.map { var c = $0; c.isEnabled = false; return c }
+                appState.updateAPIEnvironment(copy)
+            }
+            Button("Remove Disabled") {
+                var copy = env
+                copy.variables = copy.variables.filter(\.isEnabled)
+                appState.updateAPIEnvironment(copy)
+            }
+            .disabled(env.variables.allSatisfy(\.isEnabled))
+            Divider()
+            Button("Copy as .env") {
+                let txt = APIKeyValueBulkCodec.serialize(env.variables, target: bulkTarget)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(txt, forType: .string)
+            }
+            if env.variables.contains(where: \.isSecret) {
+                Button("Copy as .env (Secrets Redacted)") {
+                    let redacted = env.variables.map { v -> APIEnvironmentVariable in
+                        guard v.isSecret else { return v }
+                        var c = v
+                        c.initialValue = ""
+                        c.currentValue = ""
+                        return c
+                    }
+                    let txt = APIKeyValueBulkCodec.serialize(redacted, target: bulkTarget)
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(txt, forType: .string)
+                }
+            }
+        } label: {
+            Label("Batch", systemImage: "checklist")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(CeptraTheme.textSecondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(CeptraTheme.hoverBG, in: Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    @discardableResult
+    private func commitBulkEdit(for env: APIEnvironment) -> APIEnvironment {
+        let parsed = APIKeyValueBulkCodec.parseEnvironmentVariables(
+            bulkText,
+            existing: env.variables,
+            target: bulkTarget
+        )
+        var copy = env
+        copy.variables = parsed
+        appState.updateAPIEnvironment(copy)
+        bulkText = APIKeyValueBulkCodec.serialize(parsed, target: bulkTarget)
+        bulkIsDirty = false
+        return copy
     }
 }
 

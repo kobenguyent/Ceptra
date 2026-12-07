@@ -9,6 +9,7 @@ public enum APICodeLanguage: String, CaseIterable, Identifiable, Sendable {
     case xml
     case html
     case curl
+    case keyvalue
     case plaintext
 
     public var id: String { rawValue }
@@ -23,6 +24,7 @@ public enum APICodeLanguage: String, CaseIterable, Identifiable, Sendable {
         case .xml: return "XML"
         case .html: return "HTML"
         case .curl: return "cURL"
+        case .keyvalue: return "Key-Value"
         case .plaintext: return "Plain Text"
         }
     }
@@ -36,6 +38,7 @@ public enum APICodeLanguage: String, CaseIterable, Identifiable, Sendable {
         case .xml: return "xml"
         case .html: return "html"
         case .curl: return "curl"
+        case .keyvalue: return "keyvalue"
         case .plaintext: return "plaintext"
         }
     }
@@ -84,7 +87,7 @@ public enum APICodeFormatter {
             return beautifyCurl(code)
         case .python:
             return beautifyPython(code)
-        case .plaintext:
+        case .keyvalue, .plaintext:
             return normalizeLineEndings(code)
         }
     }

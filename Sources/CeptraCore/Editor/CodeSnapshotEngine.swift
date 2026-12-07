@@ -618,6 +618,11 @@ public enum CodeSnapshotEngine {
             collect(#""[^"]*""#, kind: .string)
             collect(#"<!--[\s\S]*?-->"#, kind: .comment)
 
+        case "keyvalue":
+            collect(#"^\s*(?:export\s+)?[A-Za-z0-9_.\-$]+(?=\s*[:=])"#, kind: .property, options: [.anchorsMatchLines])
+            collect(#"^\s*(?:export)\b"#, kind: .keyword, options: [.anchorsMatchLines])
+            collect(#"^\s*(?:#|//).*$"#, kind: .comment, options: [.anchorsMatchLines])
+
         case "plaintext":
             collect(#"^[A-Z0-9_]+(?==)"#, kind: .property, options: [.anchorsMatchLines])
             collect(#"^\s*#.*$"#, kind: .comment, options: [.anchorsMatchLines])

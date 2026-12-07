@@ -1,3 +1,4 @@
+import AppKit
 import CeptraCore
 import SwiftUI
 
@@ -342,9 +343,242 @@ struct APIScriptsPairEditorView: View {
     }
 }
 
+// MARK: - Reusable Key-Value Editor with Bulk Edit (Query Params, Form URL-Encoded, Multipart)
+
+struct APIKeyValueEditorView: View {
+    let contextID: String
+    let items: [APIKeyValueItem]
+    let keyPlaceholder: String
+    let valuePlaceholder: String
+    let addLabel: String
+    var delimiter: APIBulkEditDelimiter = .equals
+    var allowFilePath: Bool = false
+    var allowQueryString: Bool = false
+    let onChange: ([APIKeyValueItem]) -> Void
+
+    @State private var isBulkMode: Bool = false
+    @State private var bulkText: String = ""
+    @State private var bulkIsDirty: Bool = false
+
+    private var parsedPreview: [APIKeyValueItem] {
+        APIKeyValueBulkCodec.parseKeyValueItems(
+            bulkText,
+            existing: items,
+            delimiter: delimiter,
+            allowQueryString: allowQueryString
+        )
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Compact toolbar: batch actions + Key-Value / Bulk Edit toggle
+            HStack(spacing: 6) {
+                if isBulkMode {
+                    let preview = parsedPreview
+                    let enabledCount = preview.filter(\.isEnabled).count
+                    let disabledCount = preview.count - enabledCount
+                    Text("\(enabledCount) active\(disabledCount > 0 ? " · \(disabledCount) disabled" : "")")
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(CeptraTheme.cyan)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(CeptraTheme.cyan.opacity(0.12), in: Capsule())
+
+                    Text(allowQueryString
+                         ? "key=value per line · # or // to disable · paste ?a=1&b=2"
+                         : (allowFilePath ? "key=value per line · # or // to disable · file attachments preserved by key" : "key=value per line · # or // to disable"))
+                        .font(.system(size: 10))
+                        .foregroundStyle(CeptraTheme.textMuted)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else if !items.isEmpty {
+                    batchActionsMenu
+                }
+
+                Spacer(minLength: 6)
+
+                if isBulkMode {
+                    if bulkIsDirty {
+                        Button("Reset") {
+                            bulkText = APIKeyValueBulkCodec.serialize(items, delimiter: delimiter)
+                            bulkIsDirty = false
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+
+                    Button("Apply") {
+                        commitBulkEdit()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(CeptraTheme.accent)
+                    .controlSize(.mini)
+                    .disabled(!bulkIsDirty)
+                }
+
+                Picker("", selection: Binding<Bool>(
+                    get: { isBulkMode },
+                    set: { enteringBulk in
+                        if enteringBulk {
+                            bulkText = APIKeyValueBulkCodec.serialize(items, delimiter: delimiter)
+                            bulkIsDirty = false
+                            isBulkMode = true
+                        } else {
+                            if bulkIsDirty { commitBulkEdit() }
+                            isBulkMode = false
+                        }
+                    }
+                )) {
+                    Text("Key-Value").tag(false)
+                    Text("Bulk Edit").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 156)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+
+            if isBulkMode {
+                APISyntaxCodeEditor(
+                    text: Binding(
+                        get: { bulkText },
+                        set: { bulkText = $0; bulkIsDirty = true }
+                    ),
+                    language: .keyvalue,
+                    placeholder: allowQueryString
+                        ? "page=1\nlimit=25\n# debug=true\n(or paste ?page=1&limit=25)"
+                        : "field=value\nother={{variable}}\n# disabledField=old",
+                    fontSize: 12
+                )
+                .padding([.horizontal, .bottom], 12)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                            HStack(spacing: 6) {
+                                Toggle("", isOn: Binding(
+                                    get: { item.isEnabled },
+                                    set: { var copy = items; copy[idx].isEnabled = $0; onChange(copy) }
+                                ))
+                                .toggleStyle(.checkbox)
+                                .labelsHidden()
+
+                                TextField(keyPlaceholder, text: Binding(
+                                    get: { item.key },
+                                    set: { var copy = items; copy[idx].key = $0; onChange(copy) }
+                                ))
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+
+                                TextField(valuePlaceholder, text: Binding(
+                                    get: { item.value },
+                                    set: { var copy = items; copy[idx].value = $0; onChange(copy) }
+                                ))
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12, design: .monospaced))
+
+                                if allowFilePath {
+                                    Button {
+                                        let panel = NSOpenPanel()
+                                        panel.canChooseFiles = true
+                                        panel.canChooseDirectories = false
+                                        if panel.runModal() == .OK, let url = panel.url {
+                                            var copy = items
+                                            copy[idx].filePath = url.path
+                                            copy[idx].value = url.lastPathComponent
+                                            onChange(copy)
+                                        }
+                                    } label: {
+                                        Image(systemName: item.filePath != nil ? "doc.fill" : "paperclip")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(item.filePath != nil ? CeptraTheme.accent : CeptraTheme.textSecondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(item.filePath ?? "Attach File")
+                                }
+
+                                Button {
+                                    var copy = items
+                                    copy.remove(at: idx)
+                                    onChange(copy)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(CeptraTheme.textMuted)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        Button {
+                            var copy = items
+                            copy.append(APIKeyValueItem())
+                            onChange(copy)
+                        } label: {
+                            Label(addLabel, systemImage: "plus")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(CeptraTheme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 4)
+                    }
+                    .padding([.horizontal, .bottom], 12)
+                    .padding(.top, 4)
+                }
+            }
+        }
+        .onChange(of: contextID) { _, _ in
+            if isBulkMode {
+                bulkText = APIKeyValueBulkCodec.serialize(items, delimiter: delimiter)
+                bulkIsDirty = false
+            }
+        }
+    }
+
+    private var batchActionsMenu: some View {
+        Menu {
+            Button("Enable All") {
+                onChange(items.map { var c = $0; c.isEnabled = true; return c })
+            }
+            Button("Disable All") {
+                onChange(items.map { var c = $0; c.isEnabled = false; return c })
+            }
+            Button("Remove Disabled") {
+                onChange(items.filter(\.isEnabled))
+            }
+            .disabled(items.allSatisfy(\.isEnabled))
+            Divider()
+            Button("Copy All as Text") {
+                let txt = APIKeyValueBulkCodec.serialize(items, delimiter: delimiter)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(txt, forType: .string)
+            }
+        } label: {
+            Label("Batch", systemImage: "checklist")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(CeptraTheme.textSecondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(CeptraTheme.hoverBG, in: Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    private func commitBulkEdit() {
+        let parsed = parsedPreview
+        onChange(parsed)
+        bulkText = APIKeyValueBulkCodec.serialize(parsed, delimiter: delimiter)
+        bulkIsDirty = false
+    }
+}
+
 // MARK: - Reusable Hierarchical Headers Editor (Collection, Folder, Subfolder, and Request)
 
 struct APIHeadersEditorView: View {
+    var contextID: String = ""
     let headers: [APIKeyValueItem]
     var inheritedHeaders: [APIInheritedHeader] = []
     var scopeHint: String? = nil
@@ -352,14 +586,26 @@ struct APIHeadersEditorView: View {
     let onChange: ([APIKeyValueItem]) -> Void
 
     @State private var showInherited: Bool = true
+    @State private var isBulkMode: Bool = false
+    @State private var bulkText: String = ""
+    @State private var bulkIsDirty: Bool = false
 
     private var activeInheritedCount: Int {
         inheritedHeaders.filter { !$0.isOverridden }.count
     }
 
+    private var parsedBulkPreview: [APIKeyValueItem] {
+        APIKeyValueBulkCodec.parseKeyValueItems(
+            bulkText,
+            existing: headers,
+            delimiter: .colon,
+            caseInsensitiveMatch: true
+        )
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
                 if let scopeHint {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.down.right.circle")
@@ -376,161 +622,281 @@ struct APIHeadersEditorView: View {
                     .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(CeptraTheme.border, lineWidth: 1))
                 }
 
-                // Quick-add common headers
+                // Quick-add chips + Batch menu + Key-Value / Bulk Edit toggle
                 HStack(spacing: 6) {
-                    Text("Quick Add:")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(CeptraTheme.textMuted)
-                    quickHeaderChip("Accept: application/json", key: "Accept", value: "application/json")
-                    quickHeaderChip("Content-Type: JSON", key: "Content-Type", value: "application/json")
-                    quickHeaderChip("X-Request-Id: {{$guid}}", key: "X-Request-Id", value: "{{$guid}}")
-                    Spacer()
+                    if isBulkMode {
+                        let preview = parsedBulkPreview
+                        let enabledCount = preview.filter(\.isEnabled).count
+                        let disabledCount = preview.count - enabledCount
+                        Text("\(enabledCount) active\(disabledCount > 0 ? " · \(disabledCount) disabled" : "")")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(CeptraTheme.cyan)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(CeptraTheme.cyan.opacity(0.12), in: Capsule())
+
+                        Text("Header: value per line · prefix // or # to disable")
+                            .font(.system(size: 10))
+                            .foregroundStyle(CeptraTheme.textMuted)
+                            .lineLimit(1)
+                    } else {
+                        Text("Quick Add:")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(CeptraTheme.textMuted)
+                        quickHeaderChip("Accept: JSON", key: "Accept", value: "application/json")
+                        quickHeaderChip("Content-Type: JSON", key: "Content-Type", value: "application/json")
+                        quickHeaderChip("X-Request-Id", key: "X-Request-Id", value: "{{$guid}}")
+
+                        if !headers.isEmpty {
+                            Menu {
+                                Button("Enable All") {
+                                    onChange(headers.map { var c = $0; c.isEnabled = true; return c })
+                                }
+                                Button("Disable All") {
+                                    onChange(headers.map { var c = $0; c.isEnabled = false; return c })
+                                }
+                                Button("Remove Disabled") {
+                                    onChange(headers.filter(\.isEnabled))
+                                }
+                                .disabled(headers.allSatisfy(\.isEnabled))
+                                Divider()
+                                Button("Copy Headers as Text") {
+                                    let txt = APIKeyValueBulkCodec.serialize(headers, delimiter: .colon)
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(txt, forType: .string)
+                                }
+                            } label: {
+                                Label("Batch", systemImage: "checklist")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(CeptraTheme.textSecondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(CeptraTheme.hoverBG, in: Capsule())
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                        }
+                    }
+
+                    Spacer(minLength: 6)
+
+                    if isBulkMode {
+                        if bulkIsDirty {
+                            Button("Reset") {
+                                bulkText = APIKeyValueBulkCodec.serialize(headers, delimiter: .colon)
+                                bulkIsDirty = false
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        Button("Apply") {
+                            commitBulkEdit()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(CeptraTheme.accent)
+                        .controlSize(.mini)
+                        .disabled(!bulkIsDirty)
+                    }
+
+                    Picker("", selection: Binding<Bool>(
+                        get: { isBulkMode },
+                        set: { enteringBulk in
+                            if enteringBulk {
+                                bulkText = APIKeyValueBulkCodec.serialize(headers, delimiter: .colon)
+                                bulkIsDirty = false
+                                isBulkMode = true
+                            } else {
+                                if bulkIsDirty { commitBulkEdit() }
+                                isBulkMode = false
+                            }
+                        }
+                    )) {
+                        Text("Key-Value").tag(false)
+                        Text("Bulk Edit").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 156)
                 }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
 
-                // Own editable headers
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(headers.enumerated()), id: \.element.id) { idx, item in
-                        HStack(spacing: 6) {
-                            Toggle("", isOn: Binding(
-                                get: { item.isEnabled },
-                                set: { var copy = headers; copy[idx].isEnabled = $0; onChange(copy) }
-                            ))
-                            .toggleStyle(.checkbox)
-                            .labelsHidden()
+            if isBulkMode {
+                APISyntaxCodeEditor(
+                    text: Binding(
+                        get: { bulkText },
+                        set: { bulkText = $0; bulkIsDirty = true }
+                    ),
+                    language: .keyvalue,
+                    placeholder: "Accept: application/json\nX-Api-Key: {{apiKey}}\n// X-Debug: 1",
+                    fontSize: 12
+                )
+                .padding([.horizontal, .bottom], 12)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        // Own editable headers
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(headers.enumerated()), id: \.element.id) { idx, item in
+                                HStack(spacing: 6) {
+                                    Toggle("", isOn: Binding(
+                                        get: { item.isEnabled },
+                                        set: { var copy = headers; copy[idx].isEnabled = $0; onChange(copy) }
+                                    ))
+                                    .toggleStyle(.checkbox)
+                                    .labelsHidden()
 
-                            TextField("Header", text: Binding(
-                                get: { item.key },
-                                set: { var copy = headers; copy[idx].key = $0; onChange(copy) }
-                            ))
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 12, design: .monospaced))
+                                    TextField("Header", text: Binding(
+                                        get: { item.key },
+                                        set: { var copy = headers; copy[idx].key = $0; onChange(copy) }
+                                    ))
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 12, design: .monospaced))
 
-                            TextField("Value or {{variable}}", text: Binding(
-                                get: { item.value },
-                                set: { var copy = headers; copy[idx].value = $0; onChange(copy) }
-                            ))
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 12, design: .monospaced))
+                                    TextField("Value or {{variable}}", text: Binding(
+                                        get: { item.value },
+                                        set: { var copy = headers; copy[idx].value = $0; onChange(copy) }
+                                    ))
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(size: 12, design: .monospaced))
+
+                                    Button {
+                                        var copy = headers
+                                        copy.remove(at: idx)
+                                        onChange(copy)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(CeptraTheme.textMuted)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
 
                             Button {
                                 var copy = headers
-                                copy.remove(at: idx)
+                                copy.append(APIKeyValueItem())
                                 onChange(copy)
                             } label: {
-                                Image(systemName: "trash")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(CeptraTheme.textMuted)
+                                Label(addLabel, systemImage: "plus")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(CeptraTheme.accent)
                             }
                             .buttonStyle(.plain)
+                            .padding(.top, 2)
                         }
-                    }
 
-                    Button {
-                        var copy = headers
-                        copy.append(APIKeyValueItem())
-                        onChange(copy)
-                    } label: {
-                        Label(addLabel, systemImage: "plus")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(CeptraTheme.accent)
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.top, 2)
-                }
-
-                // Collapsible Inherited Headers Section (`Root → Folder → Subfolder → Request`)
-                if !inheritedHeaders.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Button {
-                            showInherited.toggle()
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: showInherited ? "chevron.down" : "chevron.right")
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundStyle(CeptraTheme.textMuted)
-                                    .frame(width: 10)
-                                Text("INHERITED HEADERS")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .tracking(0.5)
-                                    .foregroundStyle(CeptraTheme.textMuted)
-                                Text("\(activeInheritedCount) active\(inheritedHeaders.count > activeInheritedCount ? " · \(inheritedHeaders.count - activeInheritedCount) overridden" : "")")
-                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(CeptraTheme.cyan)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(CeptraTheme.cyan.opacity(0.12), in: Capsule())
-                                Spacer()
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        if showInherited {
-                            VStack(spacing: 4) {
-                                ForEach(inheritedHeaders) { inherited in
-                                    HStack(spacing: 8) {
-                                        Text(inherited.item.key)
-                                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(inherited.isOverridden ? CeptraTheme.textMuted : CeptraTheme.textPrimary)
-                                            .strikethrough(inherited.isOverridden)
-                                            .frame(minWidth: 140, alignment: .leading)
-                                            .lineLimit(1)
-
-                                        Text(inherited.item.value)
-                                            .font(.system(size: 11.5, design: .monospaced))
-                                            .foregroundStyle(inherited.isOverridden ? CeptraTheme.textMuted : CeptraTheme.textSecondary)
-                                            .strikethrough(inherited.isOverridden)
-                                            .lineLimit(1)
-                                            .truncationMode(.middle)
-                                            .textSelection(.enabled)
-
-                                        Spacer(minLength: 6)
-
-                                        Text(inherited.sourceName)
-                                            .font(.system(size: 9.5, weight: .medium))
+                        // Collapsible Inherited Headers Section (`Root → Folder → Subfolder → Request`)
+                        if !inheritedHeaders.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Button {
+                                    showInherited.toggle()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: showInherited ? "chevron.down" : "chevron.right")
+                                            .font(.system(size: 9, weight: .semibold))
                                             .foregroundStyle(CeptraTheme.textMuted)
+                                            .frame(width: 10)
+                                        Text("INHERITED HEADERS")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .tracking(0.5)
+                                            .foregroundStyle(CeptraTheme.textMuted)
+                                        Text("\(activeInheritedCount) active\(inheritedHeaders.count > activeInheritedCount ? " · \(inheritedHeaders.count - activeInheritedCount) overridden" : "")")
+                                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                            .foregroundStyle(CeptraTheme.cyan)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 1.5)
-                                            .background(CeptraTheme.hoverBG, in: Capsule())
-                                            .lineLimit(1)
+                                            .background(CeptraTheme.cyan.opacity(0.12), in: Capsule())
+                                        Spacer()
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
 
-                                        if let winner = inherited.overriddenBy {
-                                            Text("Overridden by \(winner)")
-                                                .font(.system(size: 9.5, weight: .semibold))
-                                                .foregroundStyle(CeptraTheme.accentWarm)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1.5)
-                                                .background(CeptraTheme.accentWarm.opacity(0.14), in: Capsule())
-                                                .lineLimit(1)
-                                        } else {
-                                            Button("Override") {
-                                                upsertHeader(key: inherited.item.key, value: inherited.item.value)
+                                if showInherited {
+                                    VStack(spacing: 4) {
+                                        ForEach(inheritedHeaders) { inherited in
+                                            HStack(spacing: 8) {
+                                                Text(inherited.item.key)
+                                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                                    .foregroundStyle(inherited.isOverridden ? CeptraTheme.textMuted : CeptraTheme.textPrimary)
+                                                    .strikethrough(inherited.isOverridden)
+                                                    .frame(minWidth: 140, alignment: .leading)
+                                                    .lineLimit(1)
+
+                                                Text(inherited.item.value)
+                                                    .font(.system(size: 11.5, design: .monospaced))
+                                                    .foregroundStyle(inherited.isOverridden ? CeptraTheme.textMuted : CeptraTheme.textSecondary)
+                                                    .strikethrough(inherited.isOverridden)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                                    .textSelection(.enabled)
+
+                                                Spacer(minLength: 6)
+
+                                                Text(inherited.sourceName)
+                                                    .font(.system(size: 9.5, weight: .medium))
+                                                    .foregroundStyle(CeptraTheme.textMuted)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1.5)
+                                                    .background(CeptraTheme.hoverBG, in: Capsule())
+                                                    .lineLimit(1)
+
+                                                if let winner = inherited.overriddenBy {
+                                                    Text("Overridden by \(winner)")
+                                                        .font(.system(size: 9.5, weight: .semibold))
+                                                        .foregroundStyle(CeptraTheme.accentWarm)
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 1.5)
+                                                        .background(CeptraTheme.accentWarm.opacity(0.14), in: Capsule())
+                                                        .lineLimit(1)
+                                                } else {
+                                                    Button("Override") {
+                                                        upsertHeader(key: inherited.item.key, value: inherited.item.value)
+                                                    }
+                                                    .font(.system(size: 10, weight: .medium))
+                                                    .buttonStyle(.bordered)
+                                                    .controlSize(.mini)
+                                                    .help("Copy into this level to override the inherited value")
+                                                }
                                             }
-                                            .font(.system(size: 10, weight: .medium))
-                                            .buttonStyle(.bordered)
-                                            .controlSize(.mini)
-                                            .help("Copy into this level to override the inherited value")
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 5)
+                                            .background(
+                                                CeptraTheme.panelBG.opacity(inherited.isOverridden ? 0.55 : 0.95),
+                                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            )
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                    .strokeBorder(CeptraTheme.border.opacity(inherited.isOverridden ? 0.55 : 1), lineWidth: 1)
+                                            )
                                         }
                                     }
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        CeptraTheme.panelBG.opacity(inherited.isOverridden ? 0.55 : 0.95),
-                                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                            .strokeBorder(CeptraTheme.border.opacity(inherited.isOverridden ? 0.55 : 1), lineWidth: 1)
-                                    )
                                 }
                             }
+                            .padding(.top, 6)
                         }
                     }
-                    .padding(.top, 6)
+                    .padding([.horizontal, .bottom], 12)
+                    .padding(.top, 4)
                 }
             }
-            .padding(12)
         }
+        .onChange(of: contextID) { _, _ in
+            if isBulkMode {
+                bulkText = APIKeyValueBulkCodec.serialize(headers, delimiter: .colon)
+                bulkIsDirty = false
+            }
+        }
+    }
+
+    private func commitBulkEdit() {
+        let parsed = parsedBulkPreview
+        onChange(parsed)
+        bulkText = APIKeyValueBulkCodec.serialize(parsed, delimiter: .colon)
+        bulkIsDirty = false
     }
 
     private func quickHeaderChip(_ title: String, key: String, value: String) -> some View {
@@ -578,6 +944,9 @@ struct APICollectionEditorView: View {
 
     @State private var activeTab: Tab = .overview
     @State private var revealedSecretIDs: Set<UUID> = []
+    @State private var isVariablesBulkMode: Bool = false
+    @State private var variablesBulkText: String = ""
+    @State private var variablesBulkDirty: Bool = false
 
     private var effectiveEnv: (environment: APIEnvironment?, isPinned: Bool) {
         appState.effectiveAPIEnvironment(for: collection)
@@ -742,6 +1111,7 @@ struct APICollectionEditorView: View {
                 }
             case .headers:
                 APIHeadersEditorView(
+                    contextID: collection.id.uuidString,
                     headers: collection.headers,
                     scopeHint: "Default headers inherited by every folder, subfolder, and request in \"\(collection.name)\". Precedence: Root → Folder → Subfolder → Request (innermost wins, case-insensitive).",
                     addLabel: "Add Collection Header"
@@ -889,19 +1259,135 @@ struct APICollectionEditorView: View {
         let envVarKeys: Set<String> = Set(
             effectiveEnv.environment?.variables.filter(\.isEnabled).map(\.key) ?? []
         )
+        let parsedPreview = isVariablesBulkMode
+            ? APIKeyValueBulkCodec.parseKeyValueItems(variablesBulkText, existing: collection.variables, delimiter: .equals)
+            : []
 
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Text("Collection variables are available to all requests in \"\(collection.name)\". Pinned or active Environment variables with the same name take precedence.")
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                if isVariablesBulkMode {
+                    let enabled = parsedPreview.filter(\.isEnabled).count
+                    let disabled = parsedPreview.count - enabled
+                    Text("\(enabled) active\(disabled > 0 ? " · \(disabled) disabled" : "")")
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(CeptraTheme.cyan)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(CeptraTheme.cyan.opacity(0.12), in: Capsule())
+
+                    Text(collection.variables.contains(where: \.isSecret)
+                         ? "KEY=value per line · # or // to disable · secret flags preserved (values visible here)"
+                         : "KEY=value per line · # or // to disable")
+                        .font(.system(size: 10))
+                        .foregroundStyle(CeptraTheme.textMuted)
+                        .lineLimit(1)
+                } else {
+                    Text("Available to all requests in \"\(collection.name)\". Pinned/active Env variables take precedence.")
                         .font(.system(size: 11))
                         .foregroundStyle(CeptraTheme.textMuted)
-                    Spacer()
+                        .lineLimit(1)
+
+                    if !collection.variables.isEmpty {
+                        Menu {
+                            Button("Enable All") {
+                                var c = collection
+                                c.variables = c.variables.map { var v = $0; v.isEnabled = true; return v }
+                                c.updatedAt = Date()
+                                appState.updateAPICollection(c)
+                            }
+                            Button("Disable All") {
+                                var c = collection
+                                c.variables = c.variables.map { var v = $0; v.isEnabled = false; return v }
+                                c.updatedAt = Date()
+                                appState.updateAPICollection(c)
+                            }
+                            Button("Remove Disabled") {
+                                var c = collection
+                                c.variables.removeAll { !$0.isEnabled }
+                                c.updatedAt = Date()
+                                appState.updateAPICollection(c)
+                            }
+                            .disabled(collection.variables.allSatisfy(\.isEnabled))
+                            Divider()
+                            Button("Copy Variables as Text") {
+                                let txt = APIKeyValueBulkCodec.serialize(collection.variables, delimiter: .equals)
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(txt, forType: .string)
+                            }
+                        } label: {
+                            Label("Batch", systemImage: "checklist")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(CeptraTheme.textSecondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(CeptraTheme.hoverBG, in: Capsule())
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
                 }
 
-                ForEach(Array(collection.variables.enumerated()), id: \.element.id) { idx, item in
-                    let isMasked = item.isSecret && !revealedSecretIDs.contains(item.id)
-                    let isShadowed = !item.key.isEmpty && envVarKeys.contains(item.key)
+                Spacer(minLength: 6)
+
+                if isVariablesBulkMode {
+                    if variablesBulkDirty {
+                        Button("Reset") {
+                            variablesBulkText = APIKeyValueBulkCodec.serialize(collection.variables, delimiter: .equals)
+                            variablesBulkDirty = false
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    Button("Apply") {
+                        commitVariablesBulkEdit()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(CeptraTheme.accent)
+                    .controlSize(.mini)
+                    .disabled(!variablesBulkDirty)
+                }
+
+                Picker("", selection: Binding<Bool>(
+                    get: { isVariablesBulkMode },
+                    set: { enteringBulk in
+                        if enteringBulk {
+                            variablesBulkText = APIKeyValueBulkCodec.serialize(collection.variables, delimiter: .equals)
+                            variablesBulkDirty = false
+                            isVariablesBulkMode = true
+                        } else {
+                            if variablesBulkDirty { commitVariablesBulkEdit() }
+                            isVariablesBulkMode = false
+                        }
+                    }
+                )) {
+                    Text("Key-Value").tag(false)
+                    Text("Bulk Edit").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 156)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+
+            if isVariablesBulkMode {
+                APISyntaxCodeEditor(
+                    text: Binding(
+                        get: { variablesBulkText },
+                        set: { variablesBulkText = $0; variablesBulkDirty = true }
+                    ),
+                    language: .keyvalue,
+                    placeholder: "baseUrl=https://api.example.com\ntenant=acme\n# oldVar=disabled",
+                    fontSize: 12
+                )
+                .padding([.horizontal, .bottom], 14)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(Array(collection.variables.enumerated()), id: \.element.id) { idx, item in
+                            let isMasked = item.isSecret && !revealedSecretIDs.contains(item.id)
+                            let isShadowed = !item.key.isEmpty && envVarKeys.contains(item.key)
 
                     HStack(spacing: 6) {
                         Toggle("", isOn: Binding(
@@ -996,9 +1482,28 @@ struct APICollectionEditorView: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.top, 4)
+                    }
+                    .padding([.horizontal, .bottom], 14)
+                    .padding(.top, 4)
+                }
             }
-            .padding(14)
         }
+        .onChange(of: collection.id) { _, _ in
+            if isVariablesBulkMode {
+                variablesBulkText = APIKeyValueBulkCodec.serialize(collection.variables, delimiter: .equals)
+                variablesBulkDirty = false
+            }
+        }
+    }
+
+    private func commitVariablesBulkEdit() {
+        var c = collection
+        let parsed = APIKeyValueBulkCodec.parseKeyValueItems(variablesBulkText, existing: c.variables, delimiter: .equals)
+        c.variables = parsed
+        c.updatedAt = Date()
+        appState.updateAPICollection(c)
+        variablesBulkText = APIKeyValueBulkCodec.serialize(parsed, delimiter: .equals)
+        variablesBulkDirty = false
     }
 
     private func metricCard(title: String, value: String, icon: String, tint: Color) -> some View {
@@ -1226,6 +1731,7 @@ struct APIFolderEditorView: View {
 
             case .headers:
                 APIHeadersEditorView(
+                    contextID: folder.id.uuidString,
                     headers: folder.headers,
                     inheritedHeaders: inheritedHeaders,
                     scopeHint: "Headers defined here apply to all subfolders and requests inside \"\(folder.name)\", overriding matching headers from parent folders or the root collection.",
