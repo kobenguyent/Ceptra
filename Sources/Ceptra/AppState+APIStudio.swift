@@ -152,6 +152,11 @@ extension AppState {
 
     var selectedAPIRequestContext: (collection: APICollection, request: APIRequestItem, effectiveAuth: APIAuthConfig)? {
         guard let rid = apiSelectedRequestID else { return nil }
+        if let cid = apiSelectedCollectionID,
+           let col = apiCollections.first(where: { $0.id == cid }),
+           let found = col.request(withID: rid) {
+            return (col, found.request, found.effectiveAuth)
+        }
         for col in apiCollections {
             if let found = col.request(withID: rid) {
                 return (col, found.request, found.effectiveAuth)
@@ -236,7 +241,9 @@ extension AppState {
         switch target {
         case .environment(let envID):
             guard let idx = apiEnvironments.firstIndex(where: { $0.id == envID }) else { return }
-            if let vIdx = apiEnvironments[idx].variables.firstIndex(where: { $0.key == trimmedKey }) {
+            if let vIdx = apiEnvironments[idx].variables.lastIndex(where: { $0.isEnabled && $0.key.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedKey })
+                ?? apiEnvironments[idx].variables.lastIndex(where: { $0.key.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedKey }) {
+                apiEnvironments[idx].variables[vIdx].key = trimmedKey
                 apiEnvironments[idx].variables[vIdx].currentValue = value
                 if apiEnvironments[idx].variables[vIdx].initialValue.isEmpty && !apiEnvironments[idx].variables[vIdx].isSecret {
                     apiEnvironments[idx].variables[vIdx].initialValue = value
@@ -260,7 +267,9 @@ extension AppState {
 
         case .collection(let colID):
             guard let idx = apiCollections.firstIndex(where: { $0.id == colID }) else { return }
-            if let vIdx = apiCollections[idx].variables.firstIndex(where: { $0.key == trimmedKey }) {
+            if let vIdx = apiCollections[idx].variables.lastIndex(where: { $0.isEnabled && $0.key.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedKey })
+                ?? apiCollections[idx].variables.lastIndex(where: { $0.key.trimmingCharacters(in: .whitespacesAndNewlines) == trimmedKey }) {
+                apiCollections[idx].variables[vIdx].key = trimmedKey
                 apiCollections[idx].variables[vIdx].value = value
                 apiCollections[idx].variables[vIdx].isEnabled = true
                 if let isSecret { apiCollections[idx].variables[vIdx].isSecret = isSecret }
@@ -843,13 +852,17 @@ extension AppState {
         let effectiveEnv = effectiveAPIEnvironment(for: ctx.collection).environment
         let mergedVars = APIVariableResolver.mergedVariables(collection: ctx.collection, environment: effectiveEnv)
         var colVars: [String: String] = [:]
-        for item in ctx.collection.variables where item.isEnabled && !item.key.trimmingCharacters(in: .whitespaces).isEmpty {
-            colVars[item.key] = item.value
+        for item in ctx.collection.variables where item.isEnabled {
+            let k = item.key.trimmingCharacters(in: .whitespaces)
+            guard !k.isEmpty else { continue }
+            colVars[k] = item.value
         }
         var envVars: [String: String] = [:]
         if let effectiveEnv {
-            for item in effectiveEnv.variables where item.isEnabled && !item.key.trimmingCharacters(in: .whitespaces).isEmpty {
-                envVars[item.key] = item.effectiveValue
+            for item in effectiveEnv.variables where item.isEnabled {
+                let k = item.key.trimmingCharacters(in: .whitespaces)
+                guard !k.isEmpty else { continue }
+                envVars[k] = item.effectiveValue
             }
         }
         let req = ctx.request

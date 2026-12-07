@@ -1107,16 +1107,22 @@ public struct APICollection: Identifiable, Codable, Equatable, Hashable, Sendabl
     }
 
     public mutating func setVariable(key: String, value: String) {
-        if let idx = variables.firstIndex(where: { $0.key == key }) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        // Update the last enabled row (which wins during variable merge) before falling back to a disabled row
+        if let idx = variables.lastIndex(where: { $0.isEnabled && $0.key.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed })
+            ?? variables.lastIndex(where: { $0.key.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed }) {
+            variables[idx].key = trimmed
             variables[idx].value = value
             variables[idx].isEnabled = true
         } else {
-            variables.append(APIKeyValueItem(key: key, value: value))
+            variables.append(APIKeyValueItem(key: trimmed, value: value))
         }
         updatedAt = Date()
     }
     public mutating func unsetVariable(key: String) {
-        variables.removeAll { $0.key == key }
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        variables.removeAll { $0.key.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed }
         updatedAt = Date()
     }
 }
@@ -1174,16 +1180,21 @@ public struct APIEnvironment: Identifiable, Codable, Equatable, Hashable, Sendab
     }
 
     public mutating func setVariable(key: String, value: String, isSecret: Bool = false) {
-        if let idx = variables.firstIndex(where: { $0.key == key }) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let idx = variables.lastIndex(where: { $0.isEnabled && $0.key.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed })
+            ?? variables.lastIndex(where: { $0.key.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed }) {
+            variables[idx].key = trimmed
             variables[idx].currentValue = value
             variables[idx].isEnabled = true
         } else {
-            variables.append(APIEnvironmentVariable(key: key, initialValue: isSecret ? "" : value, currentValue: value, isEnabled: true, isSecret: isSecret))
+            variables.append(APIEnvironmentVariable(key: trimmed, initialValue: isSecret ? "" : value, currentValue: value, isEnabled: true, isSecret: isSecret))
         }
         updatedAt = Date()
     }
     public mutating func unsetVariable(key: String) {
-        variables.removeAll { $0.key == key }
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        variables.removeAll { $0.key.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed }
         updatedAt = Date()
     }
 }

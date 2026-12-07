@@ -171,9 +171,10 @@ public enum APIFormatCodec {
     }
 
     private static func parsePostmanEvents(_ events: [[String: Any]]) -> (preRequest: String, postResponse: String) {
-        var preScript = ""
-        var testScript = ""
+        var preParts: [String] = []
+        var testParts: [String] = []
         for ev in events {
+            if (ev["disabled"] as? Bool) == true { continue }
             let listen = (ev["listen"] as? String)?.lowercased() ?? ""
             if let script = ev["script"] as? [String: Any] {
                 let joined: String
@@ -184,11 +185,12 @@ public enum APIFormatCodec {
                 } else {
                     continue
                 }
-                if listen == "prerequest" { preScript = joined }
-                if listen == "test" { testScript = joined }
+                guard !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                if listen == "prerequest" { preParts.append(joined) }
+                if listen == "test" { testParts.append(joined) }
             }
         }
-        return (preScript, testScript)
+        return (preParts.joined(separator: "\n\n"), testParts.joined(separator: "\n\n"))
     }
 
     private static func parsePostmanFolder(_ dict: [String: Any]) -> APIFolder {
@@ -221,17 +223,7 @@ public enum APIFormatCodec {
     private static func parsePostmanRequestItem(_ item: [String: Any]) -> APIRequestItem {
         let name = nonEmpty(item["name"] as? String) ?? "Request"
         let events = item["event"] as? [[String: Any]] ?? []
-        var preScript = ""
-        var testScript = ""
-        for ev in events {
-            let listen = (ev["listen"] as? String)?.lowercased() ?? ""
-            if let script = ev["script"] as? [String: Any],
-               let exec = script["exec"] as? [String] {
-                let joined = exec.joined(separator: "\n")
-                if listen == "prerequest" { preScript = joined }
-                if listen == "test" { testScript = joined }
-            }
-        }
+        let (preScript, testScript) = parsePostmanEvents(events)
 
         // Request can be a raw string URL or a structured object
         if let rawURL = item["request"] as? String {
@@ -428,12 +420,19 @@ public enum APIFormatCodec {
 
     private static func parsePostmanVariables(_ arr: [[String: Any]]) -> [APIKeyValueItem] {
         arr.compactMap { v in
-            let k = (v["key"] as? String) ?? ""
+            let k = nonEmpty(v["key"] as? String) ?? nonEmpty(v["id"] as? String) ?? ""
             guard !k.isEmpty else { return nil }
             let val = stringifyAny(v["value"])
-            let disabled = (v["disabled"] as? Bool) ?? false
+            let isEnabled: Bool
+            if let disabled = v["disabled"] as? Bool {
+                isEnabled = !disabled
+            } else if let enabled = v["enabled"] as? Bool {
+                isEnabled = enabled
+            } else {
+                isEnabled = true
+            }
             let isSecret = (v["type"] as? String)?.lowercased() == "secret"
-            return APIKeyValueItem(key: k, value: val, isEnabled: !disabled, isSecret: isSecret)
+            return APIKeyValueItem(key: k, value: val, isEnabled: isEnabled, isSecret: isSecret)
         }
     }
 

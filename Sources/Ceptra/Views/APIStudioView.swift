@@ -2397,8 +2397,10 @@ struct APIStudioView: View {
                     }
 
                 case .console:
-                    if res.scriptLogs.isEmpty && res.environmentUpdates.isEmpty && res.collectionUpdates.isEmpty {
-                        emptyResponseHint("Use console.log(...), pm.environment.set(...), or pm.test(...) in Pre-request / Post-response scripts to inspect live script output here.")
+                    let hasVarChanges = !res.environmentUpdates.isEmpty || !res.environmentUnsets.isEmpty
+                        || !res.collectionUpdates.isEmpty || !res.collectionUnsets.isEmpty
+                    if res.scriptLogs.isEmpty && !hasVarChanges {
+                        emptyResponseHint("Use console.log(...), pm.environment.set(...), pm.collectionVariables.set(...), or pm.test(...) in Pre-request / Post-response scripts to inspect live script output here.")
                     } else {
                         VStack(spacing: 0) {
                             HStack(spacing: 8) {
@@ -2431,30 +2433,43 @@ struct APIStudioView: View {
 
                             ScrollView {
                                 LazyVStack(alignment: .leading, spacing: 5) {
-                                    if !res.environmentUpdates.isEmpty || !res.collectionUpdates.isEmpty {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "bolt.fill")
-                                                .font(.system(size: 10))
-                                                .foregroundStyle(CeptraTheme.accent)
-                                            Text("Variables updated:")
-                                                .font(.system(size: 10.5, weight: .semibold))
-                                                .foregroundStyle(CeptraTheme.textSecondary)
-                                            ForEach(res.environmentUpdates.keys.sorted(), id: \.self) { k in
-                                                Text("env.\(k)=\(res.environmentUpdates[k] ?? "")")
-                                                    .font(.system(size: 10.5, design: .monospaced))
-                                                    .foregroundStyle(CeptraTheme.success)
-                                                    .lineLimit(1)
+                                    if hasVarChanges {
+                                        ScrollView(.horizontal, showsIndicators: false) {
+                                            HStack(spacing: 8) {
+                                                Image(systemName: "bolt.fill")
+                                                    .font(.system(size: 10))
+                                                    .foregroundStyle(CeptraTheme.accent)
+                                                Text("Variables:")
+                                                    .font(.system(size: 10.5, weight: .semibold))
+                                                    .foregroundStyle(CeptraTheme.textSecondary)
+                                                ForEach(res.environmentUpdates.keys.sorted(), id: \.self) { k in
+                                                    Text("env.\(k)=\(res.environmentUpdates[k] ?? "")")
+                                                        .font(.system(size: 10.5, design: .monospaced))
+                                                        .foregroundStyle(CeptraTheme.success)
+                                                        .lineLimit(1)
+                                                }
+                                                ForEach(res.environmentUnsets.sorted(), id: \.self) { k in
+                                                    Text("unset env.\(k)")
+                                                        .font(.system(size: 10.5, design: .monospaced))
+                                                        .foregroundStyle(CeptraTheme.warning)
+                                                        .lineLimit(1)
+                                                }
+                                                ForEach(res.collectionUpdates.keys.sorted(), id: \.self) { k in
+                                                    Text("col.\(k)=\(res.collectionUpdates[k] ?? "")")
+                                                        .font(.system(size: 10.5, design: .monospaced))
+                                                        .foregroundStyle(CeptraTheme.cyan)
+                                                        .lineLimit(1)
+                                                }
+                                                ForEach(res.collectionUnsets.sorted(), id: \.self) { k in
+                                                    Text("unset col.\(k)")
+                                                        .font(.system(size: 10.5, design: .monospaced))
+                                                        .foregroundStyle(CeptraTheme.warning)
+                                                        .lineLimit(1)
+                                                }
                                             }
-                                            ForEach(res.collectionUpdates.keys.sorted(), id: \.self) { k in
-                                                Text("col.\(k)=\(res.collectionUpdates[k] ?? "")")
-                                                    .font(.system(size: 10.5, design: .monospaced))
-                                                    .foregroundStyle(CeptraTheme.cyan)
-                                                    .lineLimit(1)
-                                            }
-                                            Spacer()
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
                                         }
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
                                         .background(CeptraTheme.panelBG, in: RoundedRectangle(cornerRadius: 6))
                                     }
 

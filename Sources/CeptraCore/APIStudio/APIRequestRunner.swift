@@ -92,7 +92,9 @@ public enum APIRequestRunner {
         }
 
         var workingURLTemplate = request.url.trimmingCharacters(in: .whitespacesAndNewlines)
-        var scriptMutatedHeaders: [String: String]? = nil
+        var scriptQueryMutatedURL: String? = nil
+        var scriptHeaderUpserts: [String: String] = [:]
+        var scriptHeaderRemovals: Set<String> = []
 
         if !preScripts.isEmpty {
             let preBodyRaw: String = {
@@ -140,15 +142,22 @@ public enum APIRequestRunner {
                 accumulatedColUnsets.insert(k)
             }
             if let updatedURL = preOutcome.mutatedURL, !updatedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                workingURLTemplate = updatedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmed = updatedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                if preOutcome.didReplaceURLBase {
+                    workingURLTemplate = trimmed
+                } else {
+                    scriptQueryMutatedURL = trimmed
+                }
             }
-            if preOutcome.mutatedHeaders != initialHeaders {
-                scriptMutatedHeaders = preOutcome.mutatedHeaders
-            }
+            scriptHeaderUpserts = preOutcome.headerUpserts
+            scriptHeaderRemovals = Set(preOutcome.headerRemovals.map { $0.lowercased() })
         }
 
         // 1. Resolve URL & enabled query params using post-pre-request variables
-        let resolvedBase = APIVariableResolver.resolve(workingURLTemplate, variables: activeVars)
+        var resolvedBase = APIVariableResolver.resolve(workingURLTemplate, variables: activeVars)
+        if let queryOnlyURL = scriptQueryMutatedURL {
+            resolvedBase = applyScriptQueryString(from: queryOnlyURL, onto: resolvedBase, variables: activeVars)
+        }
         var resolvedParams: [APIKeyValueItem] = request.queryParams
             .filter { $0.isEnabled && !$0.key.trimmingCharacters(in: .whitespaces).isEmpty }
             .map { item in
@@ -188,11 +197,17 @@ public enum APIRequestRunner {
             )
         }
 
-        // 2. Build headers + Auth (respecting hierarchy Root → Folder → Subfolder → Request, pre-request vars, and `pm.request.headers` mutations)
-        var headers: [String: String] = [:]
-        if let mutated = scriptMutatedHeaders {
+        // 2. Build headers + Auth (respecting hierarchy Root → Folder → Subfolder → Request, fresh post-script vars, and explicit `pm.request.headers` deltas)
+        var headers = resolveHeaderDict(from: mergedHeaderItems, using: activeVars)
+        if !scriptHeaderRemovals.isEmpty {
+            for existingKey in Array(headers.keys) where scriptHeaderRemovals.contains(existingKey.lowercased()) {
+                headers.removeValue(forKey: existingKey)
+            }
+        }
+        if !scriptHeaderUpserts.isEmpty {
             var keyByLower: [String: String] = [:]
-            for (rawK, rawV) in mutated {
+            for k in headers.keys { keyByLower[k.lowercased()] = k }
+            for (rawK, rawV) in scriptHeaderUpserts {
                 let k = APIVariableResolver.resolve(rawK, variables: activeVars).trimmingCharacters(in: .whitespaces)
                 guard !k.isEmpty else { continue }
                 let lower = k.lowercased()
@@ -202,8 +217,6 @@ public enum APIRequestRunner {
                 keyByLower[lower] = k
                 headers[k] = APIVariableResolver.resolve(rawV, variables: activeVars)
             }
-        } else {
-            headers = resolveHeaderDict(from: mergedHeaderItems, using: activeVars)
         }
         switch effectiveAuth.kind {
         case .bearer:
@@ -342,6 +355,7 @@ public enum APIRequestRunner {
                     requestBody: sentBodyPreview,
                     durationMs: elapsedMs,
                     assertionResults: preScriptAssertions,
+                    extractedVariables: accumulatedEnvUpdates.merging(accumulatedColUpdates) { envVal, _ in envVal },
                     environmentUpdates: accumulatedEnvUpdates,
                     environmentUnsets: Array(accumulatedEnvUnsets),
                     collectionUpdates: accumulatedColUpdates,
@@ -465,9 +479,13 @@ public enum APIRequestRunner {
                 guard let val = extracted[key], !key.isEmpty else { continue }
                 switch ext.scope {
                 case .environment:
-                    if accumulatedEnvUpdates[key] == nil { accumulatedEnvUpdates[key] = val }
+                    if accumulatedEnvUpdates[key] == nil && !accumulatedEnvUnsets.contains(key) {
+                        accumulatedEnvUpdates[key] = val
+                    }
                 case .collection:
-                    if accumulatedColUpdates[key] == nil { accumulatedColUpdates[key] = val }
+                    if accumulatedColUpdates[key] == nil && !accumulatedColUnsets.contains(key) {
+                        accumulatedColUpdates[key] = val
+                    }
                 }
             }
             for (k, v) in accumulatedColUpdates { extracted[k] = v }
@@ -546,13 +564,17 @@ public enum APIRequestRunner {
         }
 
         var colVars: [String: String] = [:]
-        for item in collection.variables where item.isEnabled && !item.key.trimmingCharacters(in: .whitespaces).isEmpty {
-            colVars[item.key] = item.value
+        for item in collection.variables where item.isEnabled {
+            let k = item.key.trimmingCharacters(in: .whitespaces)
+            guard !k.isEmpty else { continue }
+            colVars[k] = item.value
         }
         var envVars: [String: String] = [:]
         if let environment {
-            for item in environment.variables where item.isEnabled && !item.key.trimmingCharacters(in: .whitespaces).isEmpty {
-                envVars[item.key] = item.effectiveValue
+            for item in environment.variables where item.isEnabled {
+                let k = item.key.trimmingCharacters(in: .whitespaces)
+                guard !k.isEmpty else { continue }
+                envVars[k] = item.effectiveValue
             }
         }
 
@@ -778,6 +800,35 @@ public enum APIRequestRunner {
     }
 
     // MARK: - Formatting & URL Helpers
+
+    private static func applyScriptQueryString(from mutatedURL: String, onto resolvedBase: String, variables: [String: String]) -> String {
+        let baseHashParts = resolvedBase.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+        let baseWithoutHash = String(baseHashParts.first ?? "")
+        let baseFragment = baseHashParts.count > 1 ? "#" + String(baseHashParts[1]) : ""
+        let basePathOnly = String(baseWithoutHash.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+
+        let mutWithoutHash = String(mutatedURL.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+        let mutParts = mutWithoutHash.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        guard mutParts.count > 1, !mutParts[1].isEmpty else {
+            return basePathOnly + baseFragment
+        }
+        if let mutComps = URLComponents(string: mutWithoutHash), let items = mutComps.queryItems {
+            let resolvedItems = items.map { item in
+                URLQueryItem(
+                    name: APIVariableResolver.resolve(item.name, variables: variables),
+                    value: item.value.map { APIVariableResolver.resolve($0, variables: variables) }
+                )
+            }
+            if var baseComps = URLComponents(string: basePathOnly + baseFragment) {
+                baseComps.queryItems = resolvedItems.isEmpty ? nil : resolvedItems
+                if let composed = baseComps.string {
+                    return composed
+                }
+            }
+        }
+        let resolvedQuery = APIVariableResolver.resolve(String(mutParts[1]), variables: variables)
+        return basePathOnly + (resolvedQuery.isEmpty ? "" : "?\(resolvedQuery)") + baseFragment
+    }
 
     private static func buildFinalURLString(base: String, queryParams: [APIKeyValueItem]) -> String {
         guard !queryParams.isEmpty else { return base }

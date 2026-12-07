@@ -83,17 +83,23 @@ public enum APIVariableResolver {
     ) -> [String: String] {
         var result: [String: String] = [:]
         if let collection {
-            for item in collection.variables where item.isEnabled && !item.key.trimmingCharacters(in: .whitespaces).isEmpty {
-                result[item.key] = item.value
+            for item in collection.variables where item.isEnabled {
+                let k = item.key.trimmingCharacters(in: .whitespaces)
+                guard !k.isEmpty else { continue }
+                result[k] = item.value
             }
         }
         if let environment {
-            for item in environment.variables where item.isEnabled && !item.key.trimmingCharacters(in: .whitespaces).isEmpty {
-                result[item.key] = item.effectiveValue
+            for item in environment.variables where item.isEnabled {
+                let k = item.key.trimmingCharacters(in: .whitespaces)
+                guard !k.isEmpty else { continue }
+                result[k] = item.effectiveValue
             }
         }
-        for (k, v) in runtimeOverrides where !k.trimmingCharacters(in: .whitespaces).isEmpty {
-            result[k] = v
+        for (k, v) in runtimeOverrides {
+            let trimmed = k.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            result[trimmed] = v
         }
         return result
     }

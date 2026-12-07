@@ -1494,10 +1494,20 @@ struct APICollectionEditorView: View {
                 variablesBulkDirty = false
             }
         }
+        .onChange(of: collection.variables) { _, newVars in
+            if isVariablesBulkMode && !variablesBulkDirty {
+                variablesBulkText = APIKeyValueBulkCodec.serialize(newVars, delimiter: .equals)
+            }
+        }
+        .onDisappear {
+            if isVariablesBulkMode && variablesBulkDirty {
+                commitVariablesBulkEdit()
+            }
+        }
     }
 
     private func commitVariablesBulkEdit() {
-        var c = collection
+        var c = appState.apiCollections.first(where: { $0.id == collection.id }) ?? collection
         let parsed = APIKeyValueBulkCodec.parseKeyValueItems(variablesBulkText, existing: c.variables, delimiter: .equals)
         c.variables = parsed
         c.updatedAt = Date()

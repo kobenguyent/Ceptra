@@ -103,7 +103,10 @@ public struct APIScriptExecutionOutcome: Sendable {
     public let collectionUnsets: [String]
     public let localVariables: [String: String]
     public let mutatedURL: String?
+    public let didReplaceURLBase: Bool
     public let mutatedHeaders: [String: String]
+    public let headerUpserts: [String: String]
+    public let headerRemovals: [String]
     public let assertions: [APIAssertionResult]
     public let logs: [APIScriptLogEntry]
     public let hasNextRequestOverride: Bool
@@ -118,7 +121,10 @@ public struct APIScriptExecutionOutcome: Sendable {
         collectionUnsets: [String] = [],
         localVariables: [String: String] = [:],
         mutatedURL: String? = nil,
+        didReplaceURLBase: Bool = false,
         mutatedHeaders: [String: String] = [:],
+        headerUpserts: [String: String] = [:],
+        headerRemovals: [String] = [],
         assertions: [APIAssertionResult] = [],
         logs: [APIScriptLogEntry] = [],
         hasNextRequestOverride: Bool = false,
@@ -132,7 +138,10 @@ public struct APIScriptExecutionOutcome: Sendable {
         self.collectionUnsets = collectionUnsets
         self.localVariables = localVariables
         self.mutatedURL = mutatedURL
+        self.didReplaceURLBase = didReplaceURLBase
         self.mutatedHeaders = mutatedHeaders
+        self.headerUpserts = headerUpserts
+        self.headerRemovals = headerRemovals
         self.assertions = assertions
         self.logs = logs
         self.hasNextRequestOverride = hasNextRequestOverride
@@ -186,11 +195,13 @@ public enum APIScriptRuntime {
         var lastExceptionMessage: String? = nil
         var sendRequestCount = 0
 
+        var scriptLineOffset: Int32 = 0
         jsContext.exceptionHandler = { _, exception in
             guard let exception else { return }
-            let line = exception.objectForKeyedSubscript("line")?.toInt32()
+            let rawLine = exception.objectForKeyedSubscript("line")?.toInt32()
+            let adjustedLine = rawLine.map { max(1, $0 - scriptLineOffset) }
             let msg = exception.toString() ?? "Unknown script error"
-            let formatted = (line != nil && line! > 0) ? "\(msg) (line \(line!))" : msg
+            let formatted = (rawLine != nil && rawLine! > 0) ? "\(msg) (line \(adjustedLine!))" : msg
             lastExceptionMessage = formatted
         }
 
@@ -200,6 +211,15 @@ public enum APIScriptRuntime {
             collectedLogs.append(APIScriptLogEntry(level: level, source: activeSourceLabel, message: message))
         }
         jsContext.setObject(logFn, forKeyedSubscript: "__ceptraLog" as NSString)
+
+        let reportErrorFn: @convention(block) (JSValue) -> Void = { errVal in
+            let rawLine = errVal.objectForKeyedSubscript("line")?.toInt32()
+            let hasLine = errVal.hasProperty("line") && rawLine != nil && rawLine! > 0
+            let adjustedLine = rawLine.map { max(1, $0 - scriptLineOffset) }
+            let msg = errVal.toString() ?? "Unknown script error"
+            lastExceptionMessage = hasLine ? "\(msg) (line \(adjustedLine!))" : msg
+        }
+        jsContext.setObject(reportErrorFn, forKeyedSubscript: "__ceptraReportError" as NSString)
 
         let btoaFn: @convention(block) (String) -> String = { raw in
             Data(raw.utf8).base64EncodedString()
@@ -268,12 +288,16 @@ public enum APIScriptRuntime {
 
         var scriptErrorAssertions: [APIAssertionResult] = []
 
-        // Run each script unit in order (Collection -> Parent Folder -> Subfolder -> Request)
+        // Run each script unit in order (Collection -> Parent Folder -> Subfolder -> Request).
+        // Wrapped in an async IIFE so both synchronous scripts and modern Postman top-level `await`
+        // (`await pm.sendRequest(...)`, `await pm.vault.get(...)`) work seamlessly; JSC drains
+        // already-resolved microtasks before returning from `evaluateScript`.
+        scriptLineOffset = 1
         for unit in scripts {
             activeSourceLabel = unit.sourceLabel
             lastExceptionMessage = nil
             jsContext.evaluateScript(
-                "(function() {\n\(unit.code)\n})();",
+                "(async function() { try {\n\(unit.code)\n} catch (__ceptraErr) { __ceptraReportError(__ceptraErr); } })();",
                 withSourceURL: URL(string: "ceptra://script/\(unit.sourceLabel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "script").js")
             )
             if let err = lastExceptionMessage {
@@ -287,6 +311,7 @@ public enum APIScriptRuntime {
                 )
             }
         }
+        scriptLineOffset = 0
 
         // Collect final state back from JS
         let exportJSON = jsContext.evaluateScript("__ceptraExportState()")?.toString() ?? "{}"
@@ -486,7 +511,10 @@ public enum APIScriptRuntime {
         assertions.append(contentsOf: scriptErrorAssertions)
 
         let mutatedURL: String? = (dict["urlChanged"] as? Bool == true) ? (dict["url"] as? String) : nil
+        let didReplaceURLBase = (dict["urlBaseReplaced"] as? Bool) ?? false
         let mutatedHeaders = stringDict("headers", fallback: input.headers)
+        let headerUpserts = stringDict("headerUpserts")
+        let headerRemovals = stringArray("headerRemovals")
         let hasNextOverride = (dict["hasNextRequestOverride"] as? Bool) ?? false
         let nextRequest = dict["nextRequestOverride"] as? String
 
@@ -499,7 +527,10 @@ public enum APIScriptRuntime {
             collectionUnsets: stringArray("colUnsets"),
             localVariables: stringDict("local", fallback: input.localVariables),
             mutatedURL: mutatedURL,
+            didReplaceURLBase: didReplaceURLBase,
             mutatedHeaders: mutatedHeaders,
+            headerUpserts: headerUpserts,
+            headerRemovals: headerRemovals,
             assertions: assertions,
             logs: logs,
             hasNextRequestOverride: hasNextOverride,
@@ -515,9 +546,13 @@ public enum APIScriptRuntime {
   const init = JSON.parse(__ceptraInitJSON || '{}');
 
   const envMap = Object.assign({}, init.env || {});
+  const envRaw = Object.assign({}, init.env || {});
   const colMap = Object.assign({}, init.col || {});
+  const colRaw = Object.assign({}, init.col || {});
   const localMap = Object.assign({}, init.local || {});
+  const localRaw = Object.assign({}, init.local || {});
   const iterDataMap = Object.assign({}, init.iterationData || {});
+  const iterDataRaw = Object.assign({}, init.iterationData || {});
   const envUpdates = {};
   const envUnsets = new Set();
   const colUpdates = {};
@@ -525,6 +560,10 @@ public enum APIScriptRuntime {
   const testResults = [];
   let hasNextRequestOverride = false;
   let nextRequestOverride = null;
+
+  function hasOwn(obj, key) {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+  }
 
   function toVarString(val) {
     if (val === undefined || val === null) return '';
@@ -558,115 +597,326 @@ public enum APIScriptRuntime {
     return Object.assign({}, colMap, envMap, iterDataMap, localMap);
   }
 
-  function replaceInTemplate(template) {
+  function mergedAllRawVars() {
+    return Object.assign({}, colRaw, envRaw, iterDataRaw, localRaw);
+  }
+
+  function resolveTemplateWithVars(template, varsObj) {
     if (template === undefined || template === null) return '';
-    return __ceptraResolveTemplate(String(template), JSON.stringify(mergedAllVars()));
+    return __ceptraResolveTemplate(String(template), JSON.stringify(varsObj));
   }
 
-  function mapToValuesArray(map) {
-    return Object.keys(map).map(function(k) { return { key: k, value: map[k], enabled: true }; });
+  function replaceInTemplate(template) {
+    return resolveTemplateWithVars(template, mergedAllVars());
   }
 
-  // Variable scopes
-  const environmentScope = {
-    get: function(key) { return Object.prototype.hasOwnProperty.call(envMap, key) ? envMap[key] : undefined; },
-    set: function(key, val) {
-      if (!key) return;
-      const s = toVarString(val);
-      envMap[key] = s;
-      envUpdates[key] = s;
-      envUnsets.delete(key);
-    },
-    unset: function(key) {
-      delete envMap[key];
-      delete envUpdates[key];
-      envUnsets.add(key);
-    },
-    has: function(key) { return Object.prototype.hasOwnProperty.call(envMap, key); },
-    clear: function() {
-      Object.keys(envMap).forEach(function(k) { environmentScope.unset(k); });
-    },
-    toObject: function() { return Object.assign({}, envMap); },
-    toJSON: function() { return Object.assign({}, envMap); },
-    get values() { return mapToValuesArray(envMap); },
-    replaceIn: replaceInTemplate
-  };
+  function inferVarType(val) {
+    if (val === null || val === undefined) return 'any';
+    if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') return typeof val;
+    return 'json';
+  }
 
-  const collectionScope = {
-    get: function(key) { return Object.prototype.hasOwnProperty.call(colMap, key) ? colMap[key] : undefined; },
-    set: function(key, val) {
-      if (!key) return;
-      const s = toVarString(val);
-      colMap[key] = s;
-      colUpdates[key] = s;
-      colUnsets.delete(key);
-    },
-    unset: function(key) {
-      delete colMap[key];
-      delete colUpdates[key];
-      colUnsets.add(key);
-    },
-    has: function(key) { return Object.prototype.hasOwnProperty.call(colMap, key); },
-    clear: function() {
-      Object.keys(colMap).forEach(function(k) { collectionScope.unset(k); });
-    },
-    toObject: function() { return Object.assign({}, colMap); },
-    toJSON: function() { return Object.assign({}, colMap); },
-    get values() { return mapToValuesArray(colMap); },
-    replaceIn: replaceInTemplate
-  };
+  function makeEntry(k, rawVal, strVal) {
+    return {
+      id: k,
+      key: k,
+      value: rawVal,
+      enabled: true,
+      disabled: false,
+      type: inferVarType(rawVal),
+      toString: function() { return strVal; },
+      valueOf: function() { return rawVal; }
+    };
+  }
 
-  const iterationDataScope = {
-    get: function(key) { return Object.prototype.hasOwnProperty.call(iterDataMap, key) ? iterDataMap[key] : undefined; },
-    set: function(key, val) {
-      if (!key) return;
-      iterDataMap[key] = toVarString(val);
-    },
-    unset: function(key) { delete iterDataMap[key]; },
-    has: function(key) { return Object.prototype.hasOwnProperty.call(iterDataMap, key); },
-    clear: function() {
-      Object.keys(iterDataMap).forEach(function(k) { delete iterDataMap[k]; });
-    },
-    toObject: function() { return Object.assign({}, iterDataMap); },
-    toJSON: function() { return Object.assign({}, iterDataMap); },
-    get values() { return mapToValuesArray(iterDataMap); },
-    replaceIn: replaceInTemplate
-  };
+  function attachListMethods(arr, ops) {
+    const defs = {
+      all: function() { return arr.slice(); },
+      each: function(fn, ctx) { if (typeof fn === 'function') arr.forEach(function(item, i) { fn.call(ctx, item, i); }); },
+      get: function(key) { return ops.get(key); },
+      has: function(key, val) {
+        if (arguments.length >= 2) return ops.has(key) && deepEqual(ops.get(key), val);
+        return ops.has(key);
+      },
+      one: function(key) {
+        if (key === undefined || key === null) return undefined;
+        const k = String(key);
+        return arr.find(function(item) { return item.key === k || item.id === k; });
+      },
+      count: function() { return arr.length; },
+      idx: function(i) { return arr[i]; },
+      add: function(item) { ops.addItem(item); },
+      append: function(item) { ops.addItem(item); },
+      prepend: function(item) { ops.addItem(item); },
+      insert: function(item) { ops.addItem(item); },
+      upsert: function(item) { ops.addItem(item); },
+      remove: function(predicateOrKey, ctx) { ops.removeItem(predicateOrKey, ctx); },
+      clear: function() { ops.clear(); },
+      populate: function(items) { ops.assimilate(items, false); },
+      repopulate: function(items) { ops.clear(); ops.assimilate(items, false); },
+      assimilate: function(items, prune) { ops.assimilate(items, Boolean(prune)); },
+      toObject: function(excludeDisabled, caseSensitive) { return ops.toObject(excludeDisabled, caseSensitive); },
+      toJSON: function() {
+        return arr.map(function(item) {
+          return { id: item.id, key: item.key, value: item.value, enabled: true, type: item.type };
+        });
+      }
+    };
+    Object.keys(defs).forEach(function(name) {
+      Object.defineProperty(arr, name, { value: defs[name], enumerable: false, configurable: true, writable: true });
+    });
+    return arr;
+  }
+
+  function createVariableScope(scopeName, rawMap, strMap, updatesMap, unsetsSet) {
+    const mutationEntries = [];
+
+    function getVal(key) {
+      if (key === undefined || key === null) return undefined;
+      const k = String(key);
+      return hasOwn(rawMap, k) ? rawMap[k] : undefined;
+    }
+
+    function setVal(key, val) {
+      let targetKey = key;
+      let targetVal = val;
+      if (key && typeof key === 'object' && !Array.isArray(key)) {
+        if (key.disabled === true || key.enabled === false) {
+          const skipKey = key.key !== undefined ? key.key : key.id;
+          if (skipKey !== undefined && skipKey !== null && skipKey !== '') unsetVal(skipKey);
+          return;
+        }
+        targetKey = key.key !== undefined ? key.key : key.id;
+        targetVal = key.value;
+      }
+      if (targetKey === undefined || targetKey === null || targetKey === '') return;
+      const k = String(targetKey);
+      const s = toVarString(targetVal);
+      rawMap[k] = targetVal;
+      strMap[k] = s;
+      if (updatesMap) updatesMap[k] = s;
+      if (unsetsSet) unsetsSet.delete(k);
+      mutationEntries.push(['set', k, targetVal]);
+    }
+
+    function unsetVal(key) {
+      if (key === undefined || key === null || key === '') return;
+      const k = String(key);
+      delete rawMap[k];
+      delete strMap[k];
+      if (updatesMap) delete updatesMap[k];
+      if (unsetsSet) unsetsSet.add(k);
+      mutationEntries.push(['unset', k]);
+    }
+
+    function hasVal(key) {
+      if (key === undefined || key === null) return false;
+      return hasOwn(rawMap, String(key));
+    }
+
+    function clearAll() {
+      Object.keys(rawMap).forEach(function(k) { unsetVal(k); });
+    }
+
+    function toObj(_excludeDisabled, caseSensitive) {
+      const out = {};
+      Object.keys(rawMap).forEach(function(k) {
+        out[caseSensitive === false ? k.toLowerCase() : k] = rawMap[k];
+      });
+      return out;
+    }
+
+    function assimilateItems(items, prune) {
+      if (!items || typeof items !== 'object') return;
+      const kept = new Set();
+      if (Array.isArray(items)) {
+        items.forEach(function(entry) {
+          if (!entry || typeof entry !== 'object') return;
+          const k = entry.key !== undefined ? entry.key : entry.id;
+          if (k === undefined || k === null || k === '') return;
+          const ks = String(k);
+          if (entry.disabled === true || entry.enabled === false) {
+            unsetVal(ks);
+            return;
+          }
+          kept.add(ks);
+          setVal(ks, entry.value);
+        });
+      } else {
+        Object.keys(items).forEach(function(k) {
+          kept.add(k);
+          setVal(k, items[k]);
+        });
+      }
+      if (prune) {
+        Object.keys(rawMap).forEach(function(k) {
+          if (!kept.has(k)) unsetVal(k);
+        });
+      }
+    }
+
+    function removeItem(predicateOrKey, ctx) {
+      if (typeof predicateOrKey === 'function') {
+        Object.keys(rawMap).forEach(function(k) {
+          if (predicateOrKey.call(ctx, makeEntry(k, rawMap[k], strMap[k]))) unsetVal(k);
+        });
+      } else if (predicateOrKey && typeof predicateOrKey === 'object') {
+        const k = predicateOrKey.key !== undefined ? predicateOrKey.key : predicateOrKey.id;
+        unsetVal(k);
+      } else {
+        unsetVal(predicateOrKey);
+      }
+    }
+
+    function buildList() {
+      const arr = Object.keys(rawMap).map(function(k) { return makeEntry(k, rawMap[k], strMap[k]); });
+      return attachListMethods(arr, {
+        get: getVal,
+        has: hasVal,
+        addItem: setVal,
+        removeItem: removeItem,
+        clear: clearAll,
+        assimilate: assimilateItems,
+        toObject: toObj
+      });
+    }
+
+    const mutationsAPI = {
+      count: function() { return mutationEntries.length; },
+      all: function() { return mutationEntries.slice(); },
+      toObject: function() { return toObj(true, true); }
+    };
+
+    return {
+      id: scopeName + '-scope',
+      name: scopeName,
+      disabled: false,
+      isVariableScope: true,
+      mutations: mutationsAPI,
+      get: getVal,
+      set: setVal,
+      unset: unsetVal,
+      has: hasVal,
+      clear: clearAll,
+      toObject: toObj,
+      toJSON: function() { return toObj(true, true); },
+      replaceIn: function(template) {
+        return resolveTemplateWithVars(template, Object.assign({}, mergedAllVars(), strMap));
+      },
+      syncVariablesFrom: function(obj, _track, prune) {
+        assimilateItems(obj, Boolean(prune));
+        return mutationsAPI;
+      },
+      syncVariablesTo: function(obj) {
+        const target = (obj && typeof obj === 'object') ? obj : {};
+        Object.keys(rawMap).forEach(function(k) { target[k] = rawMap[k]; });
+        return target;
+      },
+      repopulate: function(items) {
+        clearAll();
+        assimilateItems(items, false);
+      },
+      assimilate: function(items, prune) { assimilateItems(items, Boolean(prune)); },
+      add: setVal,
+      upsert: setVal,
+      remove: removeItem,
+      all: function() { return buildList().all(); },
+      each: function(fn, ctx) { buildList().each(fn, ctx); },
+      keys: function() { return Object.keys(rawMap); },
+      count: function() { return Object.keys(rawMap).length; },
+      one: function(key) { return buildList().one(key); },
+      idx: function(i) { return buildList().idx(i); },
+      find: function(fn, ctx) { return buildList().find(fn, ctx); },
+      filter: function(fn, ctx) { return buildList().filter(fn, ctx); },
+      map: function(fn, ctx) { return buildList().map(fn, ctx); },
+      get values() { return buildList(); }
+    };
+  }
+
+  // Variable scopes (full Postman VariableScope + VariableList compatibility)
+  const environmentScope = createVariableScope('environment', envRaw, envMap, envUpdates, envUnsets);
+  const collectionScope = createVariableScope('collectionVariables', colRaw, colMap, colUpdates, colUnsets);
+  const iterationDataScope = createVariableScope('iterationData', iterDataRaw, iterDataMap, null, null);
+  const localScope = createVariableScope('local', localRaw, localMap, null, null);
+
+  function buildMergedVariableList() {
+    const mergedRaw = mergedAllRawVars();
+    const mergedStr = mergedAllVars();
+    const arr = Object.keys(mergedRaw).map(function(k) { return makeEntry(k, mergedRaw[k], mergedStr[k]); });
+    return attachListMethods(arr, {
+      get: function(key) { return variablesScope.get(key); },
+      has: function(key) { return variablesScope.has(key); },
+      addItem: function(item) { localScope.set(item); },
+      removeItem: function(p, ctx) { localScope.remove(p, ctx); },
+      clear: function() { localScope.clear(); },
+      assimilate: function(items, prune) { localScope.assimilate(items, prune); },
+      toObject: function(excludeDisabled, caseSensitive) { return variablesScope.toObject(excludeDisabled, caseSensitive); }
+    });
+  }
 
   const variablesScope = {
+    id: 'variables-scope',
+    name: 'variables',
+    disabled: false,
+    isVariableScope: true,
     get: function(key) {
-      if (Object.prototype.hasOwnProperty.call(localMap, key)) return localMap[key];
-      if (Object.prototype.hasOwnProperty.call(iterDataMap, key)) return iterDataMap[key];
-      if (Object.prototype.hasOwnProperty.call(envMap, key)) return envMap[key];
-      if (Object.prototype.hasOwnProperty.call(colMap, key)) return colMap[key];
-      if (typeof key === 'string' && key.startsWith('$')) {
-        const dyn = replaceInTemplate('{{' + key + '}}');
-        if (dyn !== '{{' + key + '}}') return dyn;
+      if (key === undefined || key === null) return undefined;
+      const k = String(key);
+      if (hasOwn(localRaw, k)) return localRaw[k];
+      if (hasOwn(iterDataRaw, k)) return iterDataRaw[k];
+      if (hasOwn(envRaw, k)) return envRaw[k];
+      if (hasOwn(colRaw, k)) return colRaw[k];
+      if (k.startsWith('$')) {
+        const dyn = replaceInTemplate('{{' + k + '}}');
+        if (dyn !== '{{' + k + '}}') return dyn;
       }
       return undefined;
     },
-    set: function(key, val) {
-      if (!key) return;
-      localMap[key] = toVarString(val);
-    },
-    unset: function(key) { delete localMap[key]; },
+    set: function(key, val) { localScope.set(key, val); },
+    unset: function(key) { localScope.unset(key); },
+    clear: function() { localScope.clear(); },
     has: function(key) {
-      return Object.prototype.hasOwnProperty.call(localMap, key)
-        || Object.prototype.hasOwnProperty.call(iterDataMap, key)
-        || Object.prototype.hasOwnProperty.call(envMap, key)
-        || Object.prototype.hasOwnProperty.call(colMap, key);
+      if (key === undefined || key === null) return false;
+      const k = String(key);
+      return hasOwn(localRaw, k) || hasOwn(iterDataRaw, k) || hasOwn(envRaw, k) || hasOwn(colRaw, k);
     },
-    toObject: mergedAllVars,
-    toJSON: mergedAllVars,
-    get values() { return mapToValuesArray(mergedAllVars()); },
+    toObject: function(_excludeDisabled, caseSensitive) {
+      const merged = mergedAllRawVars();
+      if (caseSensitive !== false) return merged;
+      const out = {};
+      Object.keys(merged).forEach(function(k) { out[k.toLowerCase()] = merged[k]; });
+      return out;
+    },
+    toJSON: mergedAllRawVars,
+    syncVariablesFrom: function(obj, track, prune) { return localScope.syncVariablesFrom(obj, track, prune); },
+    syncVariablesTo: function(obj) {
+      const target = (obj && typeof obj === 'object') ? obj : {};
+      const merged = mergedAllRawVars();
+      Object.keys(merged).forEach(function(k) { target[k] = merged[k]; });
+      return target;
+    },
+    repopulate: function(items) { localScope.repopulate(items); },
+    all: function() { return buildMergedVariableList().all(); },
+    each: function(fn, ctx) { buildMergedVariableList().each(fn, ctx); },
+    keys: function() { return Object.keys(mergedAllRawVars()); },
+    count: function() { return Object.keys(mergedAllRawVars()).length; },
+    get values() { return buildMergedVariableList(); },
     replaceIn: replaceInTemplate
   };
 
-  // Request headers helper (case-insensitive lookups + Postman add/upsert/remove)
+  // Request headers helper (case-insensitive lookups + Postman add/upsert/remove + delta tracking)
   const reqHeaders = Object.assign({}, init.headers || {});
+  const headerUpserts = {};
+  const headerRemovals = new Set();
   function findHeaderKey(map, name) {
     const lower = String(name || '').toLowerCase();
     return Object.keys(map).find(function(k) { return k.toLowerCase() === lower; });
+  }
+  function recordHeaderUpsert(k, v) {
+    const existingUpsert = findHeaderKey(headerUpserts, k);
+    if (existingUpsert && existingUpsert !== k) delete headerUpserts[existingUpsert];
+    headerUpserts[k] = v;
+    headerRemovals.delete(k.toLowerCase());
   }
 
   const reqHeadersAPI = {
@@ -677,13 +927,23 @@ public enum APIScriptRuntime {
     has: function(name) { return findHeaderKey(reqHeaders, name) !== undefined; },
     add: function(keyOrObj, value) {
       if (typeof keyOrObj === 'object' && keyOrObj !== null) {
-        if (keyOrObj.key) reqHeaders[String(keyOrObj.key)] = toVarString(keyOrObj.value);
+        if (keyOrObj.key) {
+          const k = String(keyOrObj.key);
+          const v = toVarString(keyOrObj.value);
+          reqHeaders[k] = v;
+          recordHeaderUpsert(k, v);
+        }
       } else if (typeof keyOrObj === 'string') {
         if (value === undefined && keyOrObj.indexOf(':') !== -1) {
           const idx = keyOrObj.indexOf(':');
-          reqHeaders[keyOrObj.slice(0, idx).trim()] = keyOrObj.slice(idx + 1).trim();
+          const k = keyOrObj.slice(0, idx).trim();
+          const v = keyOrObj.slice(idx + 1).trim();
+          reqHeaders[k] = v;
+          recordHeaderUpsert(k, v);
         } else {
-          reqHeaders[keyOrObj] = toVarString(value);
+          const v = toVarString(value);
+          reqHeaders[keyOrObj] = v;
+          recordHeaderUpsert(keyOrObj, v);
         }
       }
     },
@@ -700,10 +960,15 @@ public enum APIScriptRuntime {
       const existing = findHeaderKey(reqHeaders, k);
       if (existing && existing !== k) delete reqHeaders[existing];
       reqHeaders[k] = v;
+      recordHeaderUpsert(k, v);
     },
     remove: function(name) {
       const existing = findHeaderKey(reqHeaders, name);
       if (existing) delete reqHeaders[existing];
+      const existingUpsert = findHeaderKey(headerUpserts, name);
+      if (existingUpsert) delete headerUpserts[existingUpsert];
+      const lower = String(name || '').toLowerCase();
+      if (lower) headerRemovals.add(lower);
     },
     all: function() {
       return Object.keys(reqHeaders).map(function(k) { return { key: k, value: reqHeaders[k] }; });
@@ -716,6 +981,7 @@ public enum APIScriptRuntime {
 
   let currentRequestURL = String(init.url || '');
   let requestURLChanged = false;
+  let requestURLBaseReplaced = false;
 
   function parseQueryPairs(urlStr) {
     const idx = urlStr.indexOf('?');
@@ -807,6 +1073,7 @@ public enum APIScriptRuntime {
       update: function(nextUrl) {
         currentRequestURL = String(nextUrl || '');
         requestURLChanged = true;
+        requestURLBaseReplaced = true;
       },
       getHost: function() { return hostName; },
       getPath: function() { return pathStr; },
@@ -857,6 +1124,7 @@ public enum APIScriptRuntime {
     set: function(v) {
       currentRequestURL = (v && typeof v === 'object' && v.raw !== undefined) ? String(v.raw) : String(v || '');
       requestURLChanged = true;
+      requestURLBaseReplaced = true;
     },
     enumerable: true
   });
@@ -1385,7 +1653,25 @@ public enum APIScriptRuntime {
     __ceptraLog('info', 'Skipped test: ' + String(name || 'Unnamed Test'));
   };
 
-  // `pm.sendRequest(req, callback)`
+  function stringifyPostmanURLSpec(u) {
+    if (typeof u === 'string') return u;
+    if (!u || typeof u !== 'object') return '';
+    if (u.raw) return String(u.raw);
+    const proto = u.protocol ? (String(u.protocol).replace(/:$/, '') + '://') : 'https://';
+    const host = Array.isArray(u.host) ? u.host.join('.') : String(u.host || '');
+    const port = u.port ? (':' + String(u.port)) : '';
+    const path = Array.isArray(u.path) ? ('/' + u.path.join('/')) : (u.path ? (String(u.path).startsWith('/') ? String(u.path) : '/' + String(u.path)) : '');
+    let qs = '';
+    if (Array.isArray(u.query)) {
+      qs = u.query
+        .filter(function(q) { return q && q.key && !q.disabled; })
+        .map(function(q) { return encodeURIComponent(replaceInTemplate(q.key)) + '=' + encodeURIComponent(replaceInTemplate(toVarString(q.value))); })
+        .join('&');
+    }
+    return proto + host + port + path + (qs ? '?' + qs : '');
+  }
+
+  // `pm.sendRequest(req, callback)` — supports both callback style and modern Postman `await pm.sendRequest(req)`
   function pmSendRequest(reqSpec, callback) {
     let url = '';
     let method = 'GET';
@@ -1395,7 +1681,7 @@ public enum APIScriptRuntime {
     if (typeof reqSpec === 'string') {
       url = replaceInTemplate(reqSpec);
     } else if (reqSpec && typeof reqSpec === 'object') {
-      url = replaceInTemplate(typeof reqSpec.url === 'string' ? reqSpec.url : (reqSpec.url && reqSpec.url.raw ? reqSpec.url.raw : ''));
+      url = replaceInTemplate(stringifyPostmanURLSpec(reqSpec.url));
       method = String(reqSpec.method || 'GET').toUpperCase();
       const rawH = reqSpec.header || reqSpec.headers;
       if (Array.isArray(rawH)) {
@@ -1432,8 +1718,9 @@ public enum APIScriptRuntime {
 
     if (typeof callback === 'function') {
       callback(err, resObj);
+      return Promise.resolve(resObj);
     }
-    return { err: err, response: resObj };
+    return err ? Promise.reject(err) : Promise.resolve(resObj);
   }
 
   // Lightweight CryptoJS shim backed by Apple CryptoKit
@@ -1746,6 +2033,9 @@ public enum APIScriptRuntime {
     setEnvironmentVariable: function(k, v) { environmentScope.set(k, v); },
     getEnvironmentVariable: function(k) { return environmentScope.get(k); },
     clearEnvironmentVariable: function(k) { environmentScope.unset(k); },
+    setCollectionVariable: function(k, v) { collectionScope.set(k, v); },
+    getCollectionVariable: function(k) { return collectionScope.get(k); },
+    clearCollectionVariable: function(k) { collectionScope.unset(k); },
     setGlobalVariable: function(k, v) { environmentScope.set(k, v); },
     getGlobalVariable: function(k) { return environmentScope.get(k); },
     clearGlobalVariable: function(k) { environmentScope.unset(k); },
@@ -1787,7 +2077,10 @@ public enum APIScriptRuntime {
       local: localMap,
       url: currentRequestURL,
       urlChanged: requestURLChanged,
+      urlBaseReplaced: requestURLBaseReplaced,
       headers: reqHeaders,
+      headerUpserts: headerUpserts,
+      headerRemovals: Array.from(headerRemovals),
       tests: testResults,
       hasNextRequestOverride: hasNextRequestOverride,
       nextRequestOverride: nextRequestOverride

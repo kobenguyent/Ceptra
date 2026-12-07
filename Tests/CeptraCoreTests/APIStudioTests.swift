@@ -1555,4 +1555,239 @@ final class APIStudioTests: XCTestCase {
         XCTAssertTrue(spans.contains(where: { $0.kind == .property }))
         XCTAssertEqual(spans.filter({ $0.kind == .comment }).count, 2)
     }
+
+    // MARK: - 14. Full `pm.collectionVariables.*` VariableScope / VariableList, Delta Resolution, Async Await & Import
+
+    func testCollectionVariablesFullAPIPreRequestDeltasDuplicatesAndAsyncSendRequest() async throws {
+        // 1. Complete `pm.collectionVariables.*` VariableScope + `values` VariableList + typed values + scope-first `replaceIn` + destructuring
+        let script = #"""
+        const { get, set, has, unset, clear, replaceIn, toObject } = pm.collectionVariables;
+
+        pm.test('Initial lookup and scope-first replaceIn', () => {
+          pm.expect(get('shared')).to.equal('from-collection');
+          pm.expect(has('shared')).to.be.true;
+          pm.expect(has('missing')).to.be.false;
+          pm.expect(get()).to.be.undefined;
+          // Collection scope replaceIn prioritizes collectionVariables over environment
+          pm.expect(replaceIn('{{shared}}/{{envOnly}}')).to.equal('from-collection/env-val');
+          // pm.variables still follows standard Postman precedence (env > collection)
+          pm.expect(pm.variables.get('shared')).to.equal('from-env');
+        });
+
+        // In-run typed values (number, boolean, object, array) and `{ key, value }` overload
+        set('counter', 10);
+        set('flag', false);
+        set('meta', { role: 'admin', tags: ['a', 'b'] });
+        set({ key: 'objSet', value: 'ok' });
+
+        pm.test('Typed values survive within script execution', () => {
+          pm.expect(get('counter')).to.equal(10);
+          pm.expect(get('counter') + 5).to.equal(15);
+          pm.expect(get('flag')).to.be.false;
+          pm.expect(get('meta').role).to.equal('admin');
+          pm.expect(get('objSet')).to.equal('ok');
+          pm.expect(pm.variables.get('counter')).to.equal(10);
+          pm.expect(pm.collectionVariables.replaceIn('n={{counter}}')).to.equal('n=10');
+        });
+
+        // VariableList (`values.*`) PropertyList API + direct scope list helpers
+        pm.collectionVariables.values.add({ key: 'addedViaList', value: 'v1' });
+        pm.collectionVariables.values.upsert({ key: 'addedViaList', value: 'v2' });
+        const seenKeys = [];
+        pm.collectionVariables.values.each(v => seenKeys.push(v.key));
+
+        pm.test('pm.collectionVariables.values supports PropertyList and Array APIs', () => {
+          pm.expect(Array.isArray(pm.collectionVariables.values)).to.be.true;
+          pm.expect(pm.collectionVariables.values.all().length).to.equal(pm.collectionVariables.values.count());
+          pm.expect(pm.collectionVariables.values.get('addedViaList')).to.equal('v2');
+          pm.expect(pm.collectionVariables.values.has('addedViaList', 'v2')).to.be.true;
+          pm.expect(pm.collectionVariables.values.one('addedViaList').value).to.equal('v2');
+          pm.expect(seenKeys).to.include('addedViaList');
+          pm.expect(pm.collectionVariables.keys()).to.include('addedViaList');
+          pm.expect(pm.collectionVariables.values.toObject().addedViaList).to.equal('v2');
+          pm.expect(toObject(true, false).addedvialist).to.equal('v2');
+        });
+
+        // Predicate removal on values list + syncVariablesFrom / syncVariablesTo
+        pm.collectionVariables.values.remove(v => v.key === 'removeMe');
+        pm.collectionVariables.syncVariablesFrom({ syncedA: 'alpha', syncedB: 'beta' }, true, false);
+        const targetObj = {};
+        pm.collectionVariables.syncVariablesTo(targetObj);
+
+        pm.test('syncVariablesFrom, syncVariablesTo, remove, and mutations work', () => {
+          pm.expect(has('removeMe')).to.be.false;
+          pm.expect(targetObj.syncedA).to.equal('alpha');
+          pm.expect(targetObj.syncedB).to.equal('beta');
+          pm.expect(pm.collectionVariables.mutations.count()).to.be.above(0);
+        });
+
+        // repopulate + clear
+        pm.collectionVariables.set('ephemeral', '1');
+        unset('ephemeral');
+        pm.expect(has('ephemeral')).to.be.false;
+
+        // Prune test via syncVariablesFrom(..., true) after reading earlier assertions
+        pm.collectionVariables.syncVariablesFrom({ kept: 'yes', num: 42 }, true, true);
+        pm.test('syncVariablesFrom prune removes unlisted variables', () => {
+          pm.expect(has('shared')).to.be.false;
+          pm.expect(has('kept')).to.be.true;
+          pm.expect(pm.collectionVariables.count()).to.equal(2);
+        });
+        """#
+
+        let ctx = APIScriptExecutionContext(
+            phase: .preRequest,
+            requestID: UUID(),
+            requestName: "ColVars Full API",
+            method: "GET",
+            url: "https://api.example.com/test",
+            headers: [:],
+            bodyMode: "none",
+            rawBody: "",
+            authType: "none",
+            environmentVariables: ["shared": "from-env", "envOnly": "env-val"],
+            collectionVariables: ["shared": "from-collection", "removeMe": "bye"]
+        )
+        let outcome = await APIScriptRuntime.run(
+            scripts: [APIScriptUnit(sourceLabel: "ColVars Test", code: script)],
+            context: ctx
+        )
+        XCTAssertEqual(outcome.assertions.count, 5, "Logs: \(outcome.logs)")
+        for a in outcome.assertions {
+            XCTAssertTrue(a.passed, "Assertion '\(a.title)' failed: \(a.message ?? "")")
+        }
+        XCTAssertEqual(outcome.collectionVariables, ["kept": "yes", "num": "42"])
+        XCTAssertEqual(outcome.collectionUpdates, ["kept": "yes", "num": "42"])
+        XCTAssertTrue(outcome.collectionUnsets.contains("shared"))
+        XCTAssertTrue(outcome.collectionUnsets.contains("removeMe"))
+
+        // 2. Duplicate rows & whitespace keys in APICollection.setVariable / unsetVariable
+        var dupCol = APICollection(
+            name: "Dup Vars",
+            variables: [
+                APIKeyValueItem(key: "token", value: "disabled-first", isEnabled: false),
+                APIKeyValueItem(key: " token ", value: "enabled-second", isEnabled: true)
+            ]
+        )
+        dupCol.setVariable(key: "token", value: "fresh-token")
+        let mergedAfterSet = APIVariableResolver.mergedVariables(collection: dupCol, environment: nil)
+        XCTAssertEqual(mergedAfterSet["token"], "fresh-token")
+        dupCol.unsetVariable(key: "token")
+        XCTAssertTrue(dupCol.variables.isEmpty)
+
+        // 3. Postman import supports `id` fallback on collection variables, `enabled: false`, string `exec`, and multiple events
+        let pmJSON = #"""
+        {
+          "info": { "name": "Legacy Postman", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" },
+          "variable": [
+            { "id": "legacyVar", "value": "hello" },
+            { "key": "disabledVar", "value": "skip", "enabled": false }
+          ],
+          "item": [
+            {
+              "name": "String Exec Req",
+              "event": [
+                { "listen": "prerequest", "script": { "exec": "pm.collectionVariables.set('a', '1');" } },
+                { "listen": "prerequest", "script": { "exec": ["pm.collectionVariables.set('b', '2');"] } },
+                { "listen": "prerequest", "disabled": true, "script": { "exec": "pm.collectionVariables.set('c', '3');" } }
+              ],
+              "request": { "method": "GET", "url": "https://example.com" }
+            }
+          ]
+        }
+        """#
+        let importedCol = try XCTUnwrap(APIFormatCodec.importData(Data(pmJSON.utf8), fileName: "legacy.json").collections.first)
+        XCTAssertEqual(importedCol.variables.first(where: { $0.key == "legacyVar" })?.value, "hello")
+        XCTAssertEqual(importedCol.variables.first(where: { $0.key == "disabledVar" })?.isEnabled, false)
+        let importedPre = try XCTUnwrap(importedCol.requests.first?.preRequestScript)
+        XCTAssertTrue(importedPre.contains("set('a', '1')"))
+        XCTAssertTrue(importedPre.contains("set('b', '2')"))
+        XCTAssertFalse(importedPre.contains("set('c', '3')"))
+
+        // 4. Live localhost: top-level `await pm.sendRequest(...)` + `pm.collectionVariables.set(...)` alongside
+        //    `pm.request.headers.upsert(...)` and `pm.request.url.query.add(...)` MUST resolve fresh header/URL values
+        //    AND `pm.collectionVariables.unset(...)` MUST NOT be resurrected by a declarative extractor!
+        let pythonExec = "/usr/bin/python3"
+        guard FileManager.default.isExecutableFile(atPath: pythonExec) else { return }
+
+        let serverScript = #"""
+        import http.server, json
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_GET(self):
+                if self.path == "/fetch-token":
+                    body = json.dumps({"token": "fresh-async-tok", "userId": "99"}).encode("utf-8")
+                else:
+                    body = json.dumps({
+                        "path": self.path,
+                        "auth": self.headers.get("Authorization", ""),
+                        "extra": self.headers.get("X-Extra", ""),
+                        "token": "should-not-resurrect"
+                    }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        print(srv.server_address[1], flush=True)
+        srv.serve_forever()
+        """#
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pythonExec)
+        proc.arguments = ["-u", "-c", serverScript]
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = Pipe()
+        try proc.run()
+        defer { proc.terminate() }
+
+        var portBuf = Data()
+        while true {
+            let chunk = outPipe.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            portBuf.append(chunk)
+            if portBuf.contains(10) { break }
+        }
+        let port = try XCTUnwrap(Int((String(data: portBuf, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)))
+
+        let req = APIRequestItem(
+            name: "Async ColVar Request",
+            method: .get,
+            url: "{{baseUrl}}/users/{{userId}}",
+            headers: [APIKeyValueItem(key: "Authorization", value: "Bearer {{token}}")],
+            extractors: [APIVariableExtractor(source: .jsonPath, expression: "$.token", targetVariableName: "token", scope: .collection)],
+            preRequestScript: #"""
+            const res = await pm.sendRequest(pm.collectionVariables.replaceIn('{{baseUrl}}/fetch-token'));
+            const data = res.json();
+            pm.collectionVariables.set('token', data.token);
+            pm.collectionVariables.set('userId', data.userId);
+            pm.request.headers.upsert({ key: 'X-Extra', value: 'added-by-script' });
+            pm.request.url.query.add({ key: 'trace', value: '{{userId}}' });
+            """#,
+            postResponseScript: #"""
+            pm.collectionVariables.unset('token');
+            """#
+        )
+        let liveCol = APICollection(
+            name: "Live ColVars",
+            variables: [
+                APIKeyValueItem(key: "baseUrl", value: "http://127.0.0.1:\(port)"),
+                APIKeyValueItem(key: "token", value: "stale-old-token"),
+                APIKeyValueItem(key: "userId", value: "1")
+            ],
+            requests: [req]
+        )
+
+        let run = await APIRequestRunner.runCollection(liveCol, environment: nil)
+        let first = try XCTUnwrap(run.summary.results.first)
+        XCTAssertEqual(first.statusCode, 200, "Logs: \(first.scriptLogs)")
+        let echoed = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(first.responseBody.utf8)) as? [String: String])
+        XCTAssertEqual(echoed["auth"], "Bearer fresh-async-tok")
+        XCTAssertEqual(echoed["extra"], "added-by-script")
+        XCTAssertEqual(echoed["path"], "/users/99?trace=99")
+        XCTAssertEqual(run.collectionUpdates["userId"], "99")
+        XCTAssertNil(run.collectionUpdates["token"])
+        XCTAssertTrue(first.collectionUnsets.contains("token"))
+    }
 }
