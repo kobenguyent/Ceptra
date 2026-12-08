@@ -786,6 +786,7 @@ public enum APIRequestRunner {
 
         let summary = APICollectionRunSummary(
             collectionID: collection.id,
+            folderID: folderID,
             collectionName: folderID.flatMap { collection.folder(withID: $0)?.name }.map { "\(collection.name) / \($0)" } ?? collection.name,
             environmentName: environment?.name,
             startedAt: startedAt,

@@ -257,6 +257,7 @@ final class AppState: ObservableObject {
     @Published var apiRunningRequestIDs: Set<UUID> = []
     @Published var apiLastResult: APIExecutionResult? = nil
     @Published var apiCollectionRunSummary: APICollectionRunSummary? = nil
+    @Published var apiCollectionRunHistory: [APICollectionRunSummary] = []
     @Published var apiCollectionRunProgress: (completed: Int, total: Int)? = nil
     @Published var apiExecutionHistory: [APIExecutionResult] = []
     @Published var isAPIRunning: Bool = false

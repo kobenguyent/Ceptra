@@ -58,6 +58,95 @@ public final class APIStudioStore: @unchecked Sendable {
         }
     }
 
+    public func runHistoryStorageURL(forWorkspaceRoot rootURL: URL?) -> URL {
+        if let rootURL {
+            return rootURL
+                .appendingPathComponent(".ceptra", isDirectory: true)
+                .appendingPathComponent("api-studio", isDirectory: true)
+                .appendingPathComponent("run-history.json")
+        }
+        return fallbackDirectory.appendingPathComponent("global-run-history.json")
+    }
+
+    public func loadRunHistory(workspaceRoot: URL?) -> [APICollectionRunSummary] {
+        let url = runHistoryStorageURL(forWorkspaceRoot: workspaceRoot)
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? decoder.decode([APICollectionRunSummary].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    public func saveRunHistory(_ runs: [APICollectionRunSummary], workspaceRoot: URL?, maxRuns: Int = 50) {
+        let url = runHistoryStorageURL(forWorkspaceRoot: workspaceRoot)
+        let capped = Array(runs.prefix(maxRuns)).map { Self.compactedForPersistence($0) }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try encoder.encode(capped)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            // Non-fatal persistence error
+        }
+    }
+
+    private static let maxPersistedBodyChars = 32_768
+
+    private static func compactedForPersistence(_ summary: APICollectionRunSummary) -> APICollectionRunSummary {
+        func truncate(_ s: String) -> String {
+            guard s.count > maxPersistedBodyChars else { return s }
+            return String(s.prefix(maxPersistedBodyChars)) + "\n… (truncated in run history)"
+        }
+        let compactResults = summary.results.map { r -> APIExecutionResult in
+            let needsBodyTrim = r.responseBody.count > maxPersistedBodyChars
+                || r.prettyResponseBody.count > maxPersistedBodyChars
+                || (r.requestBody?.count ?? 0) > maxPersistedBodyChars
+            guard needsBodyTrim else { return r }
+            return APIExecutionResult(
+                id: r.id,
+                requestID: r.requestID,
+                requestName: r.requestName,
+                folderPath: r.folderPath,
+                method: r.method,
+                resolvedURL: r.resolvedURL,
+                requestHeaders: r.requestHeaders,
+                requestBody: r.requestBody.map(truncate),
+                statusCode: r.statusCode,
+                statusText: r.statusText,
+                responseHeaders: r.responseHeaders,
+                cookies: r.cookies,
+                responseBody: truncate(r.responseBody),
+                prettyResponseBody: truncate(r.prettyResponseBody),
+                responseBodyByteCount: r.responseBodyByteCount,
+                isBinaryResponse: r.isBinaryResponse,
+                durationMs: r.durationMs,
+                timings: r.timings,
+                assertionResults: r.assertionResults,
+                extractedVariables: r.extractedVariables,
+                environmentUpdates: r.environmentUpdates,
+                environmentUnsets: r.environmentUnsets,
+                collectionUpdates: r.collectionUpdates,
+                collectionUnsets: r.collectionUnsets,
+                scriptLogs: r.scriptLogs,
+                isSkipped: r.isSkipped,
+                hasNextRequestOverride: r.hasNextRequestOverride,
+                nextRequestOverride: r.nextRequestOverride,
+                errorMessage: r.errorMessage,
+                startedAt: r.startedAt,
+                finishedAt: r.finishedAt
+            )
+        }
+        return APICollectionRunSummary(
+            id: summary.id,
+            collectionID: summary.collectionID,
+            folderID: summary.folderID,
+            collectionName: summary.collectionName,
+            environmentName: summary.environmentName,
+            startedAt: summary.startedAt,
+            finishedAt: summary.finishedAt,
+            results: compactResults
+        )
+    }
+
     /// Curated, live-runnable example collection templates users can load directly into API Studio.
     public enum ExampleTemplate: String, CaseIterable, Identifiable, Sendable {
         case restCRUDChaining

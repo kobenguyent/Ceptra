@@ -19,6 +19,7 @@ struct APIStudioView: View {
 
     @State private var showingEnvironmentSheet: Bool = false
     @State private var showingImportCurlSheet: Bool = false
+    @State private var showingRunHistorySheet: Bool = false
     @State private var showingVariablesPopover: Bool = false
     @State private var variablesPopoverInitialSearch: String = ""
     @State private var snippetDraftText: String = ""
@@ -75,6 +76,35 @@ struct APIStudioView: View {
     }
 
     var body: some View {
+        studioWithLifecycle
+            .sheet(isPresented: $showingEnvironmentSheet) {
+                APIEnvironmentManagerSheet()
+                    .environmentObject(appState)
+            }
+            .sheet(isPresented: $showingImportCurlSheet) {
+                APIImportCurlSheet()
+                    .environmentObject(appState)
+            }
+            .sheet(isPresented: $showingRunHistorySheet) {
+                APICollectionRunHistorySheet(
+                    initialCollectionID: nil,
+                    initialRunID: appState.apiCollectionRunSummary?.id,
+                    onOpenRequestResult: { item in
+                        openRequestResultInTab(item)
+                    }
+                )
+                .environmentObject(appState)
+            }
+            .sheet(item: $appState.pendingAPIImportPlan) { plan in
+                APIImportDuplicateResolutionSheet(plan: plan)
+                    .environmentObject(appState)
+            }
+            .sheet(item: $renameTarget) { target in
+                renameSheetView(target)
+            }
+    }
+
+    private var studioRootContent: some View {
         VStack(spacing: 0) {
             apiTopToolbar
 
@@ -111,69 +141,67 @@ struct APIStudioView: View {
             }
         }
         .background(CeptraTheme.canvasBG)
-        .onAppear {
-            appState.ensureAPIStudioLoaded()
-            syncDefaultExpansion()
-            syncSubTabsFromActiveAPITab()
-            selectedSnippetLang = defaultSnippetLanguageForFramework()
-        }
-        .onChange(of: appState.apiCollections.map(\.id)) { _, _ in
-            syncDefaultExpansion()
-        }
-        .onChange(of: appState.apiActiveTabID) { _, _ in
-            syncSubTabsFromActiveAPITab()
-        }
-        .onChange(of: activeRequestTab) { _, newTab in
-            appState.updateActiveAPITabSubTabs(requestTab: newTab.rawValue)
-        }
-        .onChange(of: activeResponseTab) { _, newTab in
-            appState.updateActiveAPITabSubTabs(responseTab: newTab.rawValue)
-        }
-        .onChange(of: appState.apiCollectionRunSummary?.id) { _, newID in
-            if newID != nil {
-                showCollectionRunnerPane = true
+    }
+
+    private var studioWithLifecycle: some View {
+        studioRootContent
+            .onAppear {
+                appState.ensureAPIStudioLoaded()
+                syncDefaultExpansion()
+                syncSubTabsFromActiveAPITab()
+                selectedSnippetLang = defaultSnippetLanguageForFramework()
             }
-        }
-        .sheet(isPresented: $showingEnvironmentSheet) {
-            APIEnvironmentManagerSheet()
-                .environmentObject(appState)
-        }
-        .sheet(isPresented: $showingImportCurlSheet) {
-            APIImportCurlSheet()
-                .environmentObject(appState)
-        }
-        .sheet(item: $appState.pendingAPIImportPlan) { plan in
-            APIImportDuplicateResolutionSheet(plan: plan)
-                .environmentObject(appState)
-        }
-        .onChange(of: appState.pendingAPIImportPlan?.id) { _, newID in
-            if newID != nil && showingEnvironmentSheet {
-                showingEnvironmentSheet = false
+            .onChange(of: appState.apiCollections.map(\.id)) { _, _ in
+                syncDefaultExpansion()
             }
-        }
-        .sheet(item: $renameTarget) { target in
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Rename")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(CeptraTheme.textPrimary)
-                TextField("Name", text: $renameDraft)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { commitRename(target) }
-                HStack {
-                    Spacer()
-                    Button("Cancel") { renameTarget = nil }
-                        .keyboardShortcut(.cancelAction)
-                    Button("Rename") { commitRename(target) }
-                        .buttonStyle(.borderedProminent)
-                        .tint(CeptraTheme.accent)
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .onChange(of: appState.apiActiveTabID) { _, _ in
+                syncSubTabsFromActiveAPITab()
+            }
+            .onChange(of: activeRequestTab) { _, newTab in
+                appState.updateActiveAPITabSubTabs(requestTab: newTab.rawValue)
+            }
+            .onChange(of: activeResponseTab) { _, newTab in
+                appState.updateActiveAPITabSubTabs(responseTab: newTab.rawValue)
+            }
+            .onChange(of: appState.apiCollectionRunProgress != nil) { _, isRunning in
+                if isRunning {
+                    showCollectionRunnerPane = true
                 }
             }
-            .padding(18)
-            .frame(width: 340)
-            .background(CeptraTheme.panelBG)
+            .onChange(of: appState.apiCollectionRunSummary?.id) { _, newID in
+                if newID != nil {
+                    showCollectionRunnerPane = true
+                }
+            }
+            .onChange(of: appState.pendingAPIImportPlan?.id) { _, newID in
+                if newID != nil && showingEnvironmentSheet {
+                    showingEnvironmentSheet = false
+                }
+            }
+    }
+
+    private func renameSheetView(_ target: RenameTarget) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Rename")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(CeptraTheme.textPrimary)
+            TextField("Name", text: $renameDraft)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { commitRename(target) }
+            HStack {
+                Spacer()
+                Button("Cancel") { renameTarget = nil }
+                    .keyboardShortcut(.cancelAction)
+                Button("Rename") { commitRename(target) }
+                    .buttonStyle(.borderedProminent)
+                    .tint(CeptraTheme.accent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
         }
+        .padding(18)
+        .frame(width: 340)
+        .background(CeptraTheme.panelBG)
     }
 
     @ViewBuilder
@@ -200,6 +228,9 @@ struct APIStudioView: View {
                         },
                         onOpenEnvironmentManager: {
                             showingEnvironmentSheet = true
+                        },
+                        onOpenRequestResult: { item in
+                            openRequestResultInTab(item)
                         }
                     )
                 }
@@ -764,6 +795,37 @@ struct APIStudioView: View {
                 .buttonStyle(.plain)
                 .help("Manage Environments & Variables")
             }
+
+            // Collection Run History button (with live run count & latest status dot)
+            Button {
+                showingRunHistorySheet = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(appState.apiCollectionRunHistory.isEmpty ? CeptraTheme.textSecondary : CeptraTheme.accent)
+                    Text("Run History")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(CeptraTheme.textPrimary)
+                    if let latest = appState.apiCollectionRunHistory.first {
+                        Circle()
+                            .fill(latest.failedCount > 0 ? CeptraTheme.failure : (latest.passedCount > 0 ? CeptraTheme.success : CeptraTheme.warning))
+                            .frame(width: 5.5, height: 5.5)
+                        Text("\(appState.apiCollectionRunHistory.count)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(CeptraTheme.textSecondary)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(CeptraTheme.hoverBG, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(CeptraTheme.border, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .help("Open Collection Run History (\(appState.apiCollectionRunHistory.count) recorded runs)")
 
             if let col = appState.selectedAPICollection {
                 Button {
@@ -2647,122 +2709,26 @@ struct APIStudioView: View {
             .foregroundStyle(CeptraTheme.textMuted)
     }
 
-    private var collectionRunnerView: some View {
-        VStack(spacing: 0) {
-            if let prog = appState.apiCollectionRunProgress {
-                HStack(spacing: 10) {
-                    ProgressView(value: Double(prog.completed), total: Double(max(1, prog.total)))
-                        .frame(maxWidth: 240)
-                    Text("Running \(prog.completed) / \(prog.total)…")
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(CeptraTheme.textSecondary)
-                    Spacer()
-                }
-                .padding(12)
-            }
-
-            if let summary = appState.apiCollectionRunSummary {
-                HStack(spacing: 10) {
-                    Text(summary.collectionName)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(CeptraTheme.textPrimary)
-                    Text("\(summary.passedCount) passed")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(CeptraTheme.success)
-                    if summary.skippedCount > 0 {
-                        Text("\(summary.skippedCount) skipped")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(CeptraTheme.warning)
-                    }
-                    if summary.failedCount > 0 {
-                        Text("\(summary.failedCount) failed")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(CeptraTheme.failure)
-                    }
-                    Text("\(summary.totalDurationMs) ms")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(CeptraTheme.textMuted)
-                    Spacer()
-
-                    Button("Open in Replay") {
-                        appState.openAPICollectionRunInReplay(summary)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button("Export Replay HTML…") {
-                        appState.exportAPICollectionRunReplayHTML(summary)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(CeptraTheme.accent)
-                    .controlSize(.small)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .overlay(alignment: .bottom) {
-                    Rectangle().fill(CeptraTheme.border).frame(height: 1)
-                }
-
-                ScrollView {
-                    LazyVStack(spacing: 4) {
-                        ForEach(summary.results) { item in
-                            Button {
-                                appState.apiResultsByRequestID[item.requestID] = item
-                                if let ownerCol = appState.apiCollections.first(where: { $0.request(withID: item.requestID) != nil }) {
-                                    appState.openAPITab(for: .request(collectionID: ownerCol.id, requestID: item.requestID))
-                                }
-                                appState.apiLastResult = item
-                                showCollectionRunnerPane = false
-                                activeResponseTab = item.isSkipped ? .console : (item.assertionResults.isEmpty ? .body : .assertions)
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: item.isSkipped ? "forward.end.circle.fill" : (item.isSuccess ? "checkmark.circle.fill" : "xmark.circle.fill"))
-                                        .foregroundStyle(item.isSkipped ? CeptraTheme.warning : (item.isSuccess ? CeptraTheme.success : CeptraTheme.failure))
-                                    Text(item.method.rawValue)
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(methodColor(item.method))
-                                        .frame(width: 44, alignment: .leading)
-                                    Text(item.requestName)
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundStyle(CeptraTheme.textPrimary)
-                                    if !item.folderPath.isEmpty {
-                                        Text(item.folderPath)
-                                            .font(.system(size: 10.5))
-                                            .foregroundStyle(CeptraTheme.textMuted)
-                                    }
-                                    Spacer()
-                                    if !item.assertionResults.isEmpty {
-                                        let pass = item.assertionResults.filter(\.passed).count
-                                        Text("Tests \(pass)/\(item.assertionResults.count)")
-                                            .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundStyle(item.allAssertionsPassed ? CeptraTheme.success : CeptraTheme.failure)
-                                    }
-                                    if item.isSkipped {
-                                        Text("SKIP")
-                                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(CeptraTheme.warning)
-                                    } else if let code = item.statusCode {
-                                        Text("\(code)")
-                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(code < 400 ? CeptraTheme.success : CeptraTheme.failure)
-                                    }
-                                    Text("\(item.durationMs)ms")
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(CeptraTheme.textMuted)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(CeptraTheme.panelBG, in: RoundedRectangle(cornerRadius: 6))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(10)
-                }
-            } else if appState.apiCollectionRunProgress == nil {
-                emptyResponseHint("Click Run Collection in the toolbar to execute every request sequentially with variable chaining.")
-            }
+    private func openRequestResultInTab(_ item: APIExecutionResult) {
+        appState.apiResultsByRequestID[item.requestID] = item
+        if let ownerCol = appState.apiCollections.first(where: { $0.request(withID: item.requestID) != nil }) {
+            appState.openAPITab(for: .request(collectionID: ownerCol.id, requestID: item.requestID))
         }
+        appState.apiLastResult = item
+        showCollectionRunnerPane = false
+        activeResponseTab = item.isSkipped ? .console : (item.assertionResults.isEmpty ? .body : .assertions)
+    }
+
+    private var collectionRunnerView: some View {
+        APICollectionRunnerCompactPane(
+            onOpenRequestResult: { item in
+                openRequestResultInTab(item)
+            },
+            onOpenFullHistory: {
+                showingRunHistorySheet = true
+            }
+        )
+        .environmentObject(appState)
     }
 
     private func emptyResponseHint(_ text: String) -> some View {

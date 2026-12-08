@@ -85,7 +85,9 @@ extension AppState {
         apiRecentlyClosedTabs = []
         apiResultsByRequestID = [:]
         apiLastResult = nil
-        apiCollectionRunSummary = nil
+        let loadedHistory = apiStudioStore.loadRunHistory(workspaceRoot: workspace?.rootURL)
+        apiCollectionRunHistory = loadedHistory
+        apiCollectionRunSummary = loadedHistory.first
         apiExecutionHistory = []
 
         let sanitized = APIStudioTabManager.sanitizedTabs(
@@ -1131,7 +1133,7 @@ extension AppState {
                 }
             )
             guard let self, !Task.isCancelled else { return }
-            self.apiCollectionRunSummary = outcome.summary
+            self.recordAPICollectionRun(outcome.summary)
             for res in outcome.summary.results {
                 self.apiResultsByRequestID[res.requestID] = res
             }
@@ -1245,6 +1247,66 @@ extension AppState {
         if changed {
             saveAPIStudio()
         }
+    }
+
+    // MARK: - Collection Run History Management
+
+    func recordAPICollectionRun(_ summary: APICollectionRunSummary) {
+        apiCollectionRunSummary = summary
+        apiCollectionRunHistory.removeAll { $0.id == summary.id }
+        apiCollectionRunHistory.insert(summary, at: 0)
+        if apiCollectionRunHistory.count > 50 {
+            apiCollectionRunHistory.removeLast(apiCollectionRunHistory.count - 50)
+        }
+        apiStudioStore.saveRunHistory(apiCollectionRunHistory, workspaceRoot: workspace?.rootURL)
+    }
+
+    func selectAPICollectionRun(_ summary: APICollectionRunSummary) {
+        apiCollectionRunSummary = summary
+    }
+
+    func deleteAPICollectionRun(id: UUID) {
+        apiCollectionRunHistory.removeAll { $0.id == id }
+        if apiCollectionRunSummary?.id == id {
+            apiCollectionRunSummary = apiCollectionRunHistory.first
+        }
+        apiStudioStore.saveRunHistory(apiCollectionRunHistory, workspaceRoot: workspace?.rootURL)
+    }
+
+    func clearAPICollectionRunHistory(forCollectionID collectionID: UUID? = nil) {
+        if let collectionID {
+            apiCollectionRunHistory.removeAll { $0.collectionID == collectionID }
+            if apiCollectionRunSummary?.collectionID == collectionID {
+                apiCollectionRunSummary = apiCollectionRunHistory.first
+            }
+        } else {
+            apiCollectionRunHistory.removeAll()
+            apiCollectionRunSummary = nil
+        }
+        apiStudioStore.saveRunHistory(apiCollectionRunHistory, workspaceRoot: workspace?.rootURL)
+    }
+
+    func rerunCollectionRun(_ summary: APICollectionRunSummary) {
+        guard apiCollections.contains(where: { $0.id == summary.collectionID }) else {
+            showBanner("Collection \"\(summary.collectionName)\" no longer exists in this workspace.", isError: true)
+            return
+        }
+        runAPICollection(collectionID: summary.collectionID, folderID: summary.folderID)
+    }
+
+    func collectionRunHistory(forCollectionID collectionID: UUID) -> [APICollectionRunSummary] {
+        apiCollectionRunHistory.filter { $0.collectionID == collectionID }
+    }
+
+    func previousCollectionRun(before run: APICollectionRunSummary) -> APICollectionRunSummary? {
+        let sameCollection = apiCollectionRunHistory.filter {
+            $0.collectionID == run.collectionID && $0.folderID == run.folderID
+        }
+        guard let idx = sameCollection.firstIndex(where: { $0.id == run.id }),
+              idx + 1 < sameCollection.count else {
+            return nil
+        }
+        return sameCollection[idx + 1]
     }
 
     // MARK: - Replay HTML & Automated Test Suite Bridge

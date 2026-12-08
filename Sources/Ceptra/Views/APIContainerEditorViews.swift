@@ -932,6 +932,7 @@ struct APICollectionEditorView: View {
     let onAddRequest: () -> Void
     let onAddFolder: () -> Void
     let onOpenEnvironmentManager: () -> Void
+    var onOpenRequestResult: ((APIExecutionResult) -> Void)? = nil
 
     enum Tab: String, CaseIterable, Identifiable {
         case overview = "Overview"
@@ -939,6 +940,7 @@ struct APICollectionEditorView: View {
         case headers = "Headers"
         case variables = "Variables"
         case scripts = "Scripts"
+        case runs = "Runs"
         var id: String { rawValue }
     }
 
@@ -1135,6 +1137,20 @@ struct APICollectionEditorView: View {
                     ),
                     scopeDescription: "Collection scripts execute in Ceptra's native JavaScriptCore pm.* sandbox before/after every request in \"\(collection.name)\" (pm.environment, pm.collectionVariables, pm.request, pm.response, pm.test, pm.expect, pm.sendRequest, CryptoJS, console.log) and round-trip on Postman v2.1 export."
                 )
+            case .runs:
+                APICollectionRunHistoryWorkspace(
+                    scopedCollectionID: collection.id,
+                    onOpenRequestResult: { result in
+                        if let onOpenRequestResult {
+                            onOpenRequestResult(result)
+                        } else {
+                            appState.apiResultsByRequestID[result.requestID] = result
+                            appState.openAPITab(for: .request(collectionID: collection.id, requestID: result.requestID))
+                            appState.apiLastResult = result
+                        }
+                    }
+                )
+                .environmentObject(appState)
             }
         }
         .background(CeptraTheme.canvasBG)
@@ -1152,6 +1168,9 @@ struct APICollectionEditorView: View {
             return n > 0 ? "\(n)" : nil
         case .scripts:
             return collection.hasScripts ? "•" : nil
+        case .runs:
+            let n = appState.collectionRunHistory(forCollectionID: collection.id).count
+            return n > 0 ? "\(n)" : nil
         }
     }
 

@@ -2103,4 +2103,89 @@ final class APIStudioTests: XCTestCase {
         XCTAssertTrue(decodedLegacy.openTabs.isEmpty)
         XCTAssertNil(decodedLegacy.activeTabID)
     }
+
+    // MARK: - 17. Collection Run History Analytics, Diff, Filter & Persistence
+
+    func testCollectionRunHistoryAnalyticsDiffFilterAndPersistence() throws {
+        let colID = UUID()
+        let folderID = UUID()
+        let reqAuthID = UUID()
+        let reqOrdersID = UUID()
+        let reqSkipID = UUID()
+
+        let prevRun = APICollectionRunSummary(
+            collectionID: colID,
+            folderID: folderID,
+            collectionName: "Payments API / Checkout",
+            environmentName: "Staging",
+            startedAt: Date().addingTimeInterval(-300),
+            finishedAt: Date().addingTimeInterval(-299),
+            results: [
+                APIExecutionResult(requestID: reqAuthID, requestName: "Auth Login", method: .post, resolvedURL: "https://api.test/auth", statusCode: 500, durationMs: 220),
+                APIExecutionResult(requestID: reqOrdersID, requestName: "Create Order", method: .post, resolvedURL: "https://api.test/orders", statusCode: 201, durationMs: 180),
+                APIExecutionResult(requestID: reqSkipID, requestName: "Optional Webhook", method: .get, resolvedURL: "https://api.test/hook", isSkipped: true)
+            ]
+        )
+
+        let hugeBody = String(repeating: "x", count: 40_000)
+        let currentRun = APICollectionRunSummary(
+            collectionID: colID,
+            folderID: folderID,
+            collectionName: "Payments API / Checkout",
+            environmentName: "Staging",
+            startedAt: Date().addingTimeInterval(-30),
+            finishedAt: Date().addingTimeInterval(-29),
+            results: [
+                APIExecutionResult(requestID: reqAuthID, requestName: "Auth Login", method: .post, resolvedURL: "https://api.test/auth", statusCode: 200, responseBody: hugeBody, prettyResponseBody: hugeBody, responseBodyByteCount: 40_000, durationMs: 95),
+                APIExecutionResult(requestID: reqOrdersID, requestName: "Create Order", method: .post, resolvedURL: "https://api.test/orders", statusCode: 422, durationMs: 140),
+                APIExecutionResult(requestID: reqSkipID, requestName: "Optional Webhook", method: .get, resolvedURL: "https://api.test/hook", isSkipped: true)
+            ]
+        )
+
+        // 1. Summary computed metrics
+        XCTAssertEqual(currentRun.totalCount, 3)
+        XCTAssertEqual(currentRun.passedCount, 1)
+        XCTAssertEqual(currentRun.failedCount, 1)
+        XCTAssertEqual(currentRun.skippedCount, 1)
+        XCTAssertEqual(currentRun.passRate, 50.0, accuracy: 0.01)
+        XCTAssertEqual(currentRun.avgDurationMs, 117)
+        XCTAssertEqual(currentRun.p95DurationMs, 140)
+        XCTAssertEqual(currentRun.totalBytesReceived, 40_000)
+        XCTAssertEqual(currentRun.status, .failed)
+
+        // 2. Diff vs previous run detects newly fixed, newly failed, status changes, and duration improvement
+        let diff = APICollectionRunAnalytics.diff(current: currentRun, previous: prevRun)
+        XCTAssertEqual(diff.newlyFixedRequests, ["Auth Login"])
+        XCTAssertEqual(diff.newlyFailedRequests, ["Create Order"])
+        XCTAssertEqual(diff.durationDeltaMs, (95 + 140) - (220 + 180))
+        XCTAssertEqual(diff.statusChanges.count, 2)
+
+        // 3. Trend & filter/sort helpers
+        let trend = APICollectionRunAnalytics.trend(for: [currentRun, prevRun])
+        XCTAssertEqual(trend.totalRuns, 2)
+        XCTAssertEqual(trend.passingRuns, 0)
+        XCTAssertEqual(trend.fastestDurationMs, 235)
+        XCTAssertEqual(trend.slowestDurationMs, 400)
+
+        let failedOnly = APICollectionRunAnalytics.filterAndSort(currentRun.results, filter: .failed)
+        XCTAssertEqual(failedOnly.map(\.requestName), ["Create Order"])
+        let slowestFirst = APICollectionRunAnalytics.filterAndSort(currentRun.results, filter: .all, sort: .slowestFirst)
+        XCTAssertEqual(slowestFirst.first?.requestName, "Create Order")
+        let searched = APICollectionRunAnalytics.filterAndSort(currentRun.results, filter: .all, query: "422")
+        XCTAssertEqual(searched.map(\.requestName), ["Create Order"])
+
+        // 4. APIStudioStore run history persistence round-trips cleanly & bounds huge bodies
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ceptra-run-hist-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = APIStudioStore(fallbackDirectory: tmpDir)
+        store.saveRunHistory([currentRun, prevRun], workspaceRoot: tmpDir)
+        let loaded = store.loadRunHistory(workspaceRoot: tmpDir)
+        XCTAssertEqual(loaded.count, 2)
+        XCTAssertEqual(loaded[0].id, currentRun.id)
+        XCTAssertEqual(loaded[0].folderID, folderID)
+        XCTAssertTrue(loaded[0].results[0].responseBody.contains("truncated in run history"))
+        XCTAssertLessThan(loaded[0].results[0].responseBody.count, 35_000)
+    }
 }

@@ -1496,9 +1496,150 @@ public struct APIExecutionResult: Identifiable, Codable, Equatable, Hashable, Se
     }
 }
 
+public enum APIRunResultFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "All"
+    case passed = "Passed"
+    case failed = "Failed"
+    case skipped = "Skipped"
+    public var id: String { rawValue }
+}
+
+public enum APIRunResultSort: String, CaseIterable, Identifiable, Sendable {
+    case executionOrder = "Execution Order"
+    case slowestFirst = "Slowest First"
+    case statusFirst = "Failures First"
+    public var id: String { rawValue }
+}
+
+public struct APICollectionRunDiff: Equatable, Sendable {
+    public let previousRunID: UUID
+    public let durationDeltaMs: Int
+    public let passRateDelta: Double
+    public let newlyFailedRequests: [String]
+    public let newlyFixedRequests: [String]
+    public let statusChanges: [(requestName: String, from: Int?, to: Int?)]
+
+    public static func == (lhs: APICollectionRunDiff, rhs: APICollectionRunDiff) -> Bool {
+        lhs.previousRunID == rhs.previousRunID
+            && lhs.durationDeltaMs == rhs.durationDeltaMs
+            && abs(lhs.passRateDelta - rhs.passRateDelta) < 0.001
+            && lhs.newlyFailedRequests == rhs.newlyFailedRequests
+            && lhs.newlyFixedRequests == rhs.newlyFixedRequests
+            && lhs.statusChanges.count == rhs.statusChanges.count
+            && zip(lhs.statusChanges, rhs.statusChanges).allSatisfy { $0.requestName == $1.requestName && $0.from == $1.from && $0.to == $1.to }
+    }
+}
+
+public struct APICollectionRunTrend: Equatable, Sendable {
+    public let totalRuns: Int
+    public let passingRuns: Int
+    public let averagePassRate: Double
+    public let averageDurationMs: Int
+    public let fastestDurationMs: Int
+    public let slowestDurationMs: Int
+}
+
+public enum APICollectionRunAnalytics {
+    public static func diff(current: APICollectionRunSummary, previous: APICollectionRunSummary) -> APICollectionRunDiff {
+        var prevByKey: [String: APIExecutionResult] = [:]
+        for r in previous.results {
+            prevByKey[r.requestID.uuidString] = r
+            prevByKey["name:\(r.requestName)"] = r
+        }
+
+        var newlyFailed: [String] = []
+        var newlyFixed: [String] = []
+        var statusChanges: [(requestName: String, from: Int?, to: Int?)] = []
+        var seenFailed: Set<String> = []
+        var seenFixed: Set<String> = []
+
+        for r in current.results {
+            guard let prev = prevByKey[r.requestID.uuidString] ?? prevByKey["name:\(r.requestName)"] else { continue }
+            let curFailed = !r.isSkipped && !r.isSuccess
+            let prevFailed = !prev.isSkipped && !prev.isSuccess
+            if curFailed && !prevFailed && seenFailed.insert(r.requestName).inserted {
+                newlyFailed.append(r.requestName)
+            } else if !curFailed && !r.isSkipped && prevFailed && seenFixed.insert(r.requestName).inserted {
+                newlyFixed.append(r.requestName)
+            }
+            if r.statusCode != prev.statusCode {
+                statusChanges.append((r.requestName, prev.statusCode, r.statusCode))
+            }
+        }
+
+        return APICollectionRunDiff(
+            previousRunID: previous.id,
+            durationDeltaMs: current.totalDurationMs - previous.totalDurationMs,
+            passRateDelta: current.passRate - previous.passRate,
+            newlyFailedRequests: newlyFailed,
+            newlyFixedRequests: newlyFixed,
+            statusChanges: statusChanges
+        )
+    }
+
+    public static func trend(for runs: [APICollectionRunSummary]) -> APICollectionRunTrend {
+        guard !runs.isEmpty else {
+            return APICollectionRunTrend(totalRuns: 0, passingRuns: 0, averagePassRate: 0, averageDurationMs: 0, fastestDurationMs: 0, slowestDurationMs: 0)
+        }
+        let passing = runs.filter { $0.failedCount == 0 && $0.totalCount > 0 }.count
+        let avgPass = runs.reduce(0.0) { $0 + $1.passRate } / Double(runs.count)
+        let durations = runs.map(\.totalDurationMs)
+        let avgDur = durations.reduce(0, +) / max(1, durations.count)
+        return APICollectionRunTrend(
+            totalRuns: runs.count,
+            passingRuns: passing,
+            averagePassRate: avgPass,
+            averageDurationMs: avgDur,
+            fastestDurationMs: durations.min() ?? 0,
+            slowestDurationMs: durations.max() ?? 0
+        )
+    }
+
+    public static func filterAndSort(
+        _ results: [APIExecutionResult],
+        filter: APIRunResultFilter,
+        sort: APIRunResultSort = .executionOrder,
+        query: String = ""
+    ) -> [APIExecutionResult] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var out = results.filter { item in
+            switch filter {
+            case .all: break
+            case .passed: if item.isSkipped || !item.isSuccess { return false }
+            case .failed: if item.isSkipped || item.isSuccess { return false }
+            case .skipped: if !item.isSkipped { return false }
+            }
+            guard !trimmed.isEmpty else { return true }
+            if item.requestName.lowercased().contains(trimmed) { return true }
+            if item.folderPath.lowercased().contains(trimmed) { return true }
+            if item.resolvedURL.lowercased().contains(trimmed) { return true }
+            if item.method.rawValue.lowercased().contains(trimmed) { return true }
+            if let code = item.statusCode, String(code).contains(trimmed) { return true }
+            if item.errorMessage?.lowercased().contains(trimmed) == true { return true }
+            return false
+        }
+
+        switch sort {
+        case .executionOrder:
+            break
+        case .slowestFirst:
+            out.sort { $0.durationMs > $1.durationMs }
+        case .statusFirst:
+            func rank(_ r: APIExecutionResult) -> Int {
+                if !r.isSkipped && !r.isSuccess { return 0 }
+                if r.isSkipped { return 1 }
+                return 2
+            }
+            out.sort { rank($0) < rank($1) }
+        }
+        return out
+    }
+}
+
 public struct APICollectionRunSummary: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
     public let collectionID: UUID
+    public let folderID: UUID?
     public let collectionName: String
     public let environmentName: String?
     public let startedAt: Date
@@ -1508,6 +1649,7 @@ public struct APICollectionRunSummary: Identifiable, Codable, Equatable, Sendabl
     public init(
         id: UUID = UUID(),
         collectionID: UUID,
+        folderID: UUID? = nil,
         collectionName: String,
         environmentName: String? = nil,
         startedAt: Date,
@@ -1516,6 +1658,7 @@ public struct APICollectionRunSummary: Identifiable, Codable, Equatable, Sendabl
     ) {
         self.id = id
         self.collectionID = collectionID
+        self.folderID = folderID
         self.collectionName = collectionName
         self.environmentName = environmentName
         self.startedAt = startedAt
@@ -1523,12 +1666,58 @@ public struct APICollectionRunSummary: Identifiable, Codable, Equatable, Sendabl
         self.results = results
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, collectionID, folderID, collectionName, environmentName, startedAt, finishedAt, results
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        collectionID = try c.decode(UUID.self, forKey: .collectionID)
+        folderID = try c.decodeIfPresent(UUID.self, forKey: .folderID)
+        collectionName = try c.decode(String.self, forKey: .collectionName)
+        environmentName = try c.decodeIfPresent(String.self, forKey: .environmentName)
+        startedAt = try c.decodeIfPresent(Date.self, forKey: .startedAt) ?? Date()
+        finishedAt = try c.decodeIfPresent(Date.self, forKey: .finishedAt) ?? startedAt
+        results = try c.decodeIfPresent([APIExecutionResult].self, forKey: .results) ?? []
+    }
+
+    public var totalCount: Int { results.count }
     public var passedCount: Int { results.filter { !$0.isSkipped && $0.isSuccess }.count }
     public var skippedCount: Int { results.filter(\.isSkipped).count }
     public var failedCount: Int { results.filter { !$0.isSkipped && !$0.isSuccess }.count }
     public var totalDurationMs: Int { results.reduce(0) { $0 + $1.durationMs } }
     public var totalAssertionsPassed: Int { results.flatMap(\.assertionResults).filter(\.passed).count }
     public var totalAssertionsFailed: Int { results.flatMap(\.assertionResults).filter { !$0.passed }.count }
+    public var totalAssertionsCount: Int { totalAssertionsPassed + totalAssertionsFailed }
+    public var totalBytesReceived: Int { results.reduce(0) { $0 + $1.responseBodyByteCount } }
+    public var allPassed: Bool { failedCount == 0 && totalCount > 0 }
+
+    public var passRate: Double {
+        let evaluated = passedCount + failedCount
+        guard evaluated > 0 else { return totalCount > 0 ? 100.0 : 0.0 }
+        return (Double(passedCount) / Double(evaluated)) * 100.0
+    }
+
+    public var avgDurationMs: Int {
+        let executed = results.filter { !$0.isSkipped }
+        guard !executed.isEmpty else { return 0 }
+        return executed.reduce(0) { $0 + $1.durationMs } / executed.count
+    }
+
+    public var p95DurationMs: Int {
+        let sorted = results.filter { !$0.isSkipped }.map(\.durationMs).sorted()
+        guard !sorted.isEmpty else { return 0 }
+        let idx = min(sorted.count - 1, max(0, Int(ceil(Double(sorted.count) * 0.95)) - 1))
+        return sorted[idx]
+    }
+
+    public var status: ExecutionStatus {
+        if failedCount > 0 { return .failed }
+        if passedCount > 0 { return .passed }
+        if skippedCount > 0 { return .skipped }
+        return .idle
+    }
 
     /// Converts this API Collection Run into Ceptra's native Time-Travel Replay Report & Trace Bundle
     /// so users can inspect it in Replay Inspector or export a standalone interactive HTML Replay report.
