@@ -88,6 +88,13 @@ extension AppState {
         let loadedHistory = apiStudioStore.loadRunHistory(workspaceRoot: workspace?.rootURL)
         apiCollectionRunHistory = loadedHistory
         apiCollectionRunSummary = loadedHistory.first
+        let loadedLoadHistory = apiStudioStore.loadLoadTestHistory(workspaceRoot: workspace?.rootURL)
+        apiLoadTestHistory = loadedLoadHistory
+        apiSelectedLoadTestSummary = loadedLoadHistory.first
+        apiActiveLoadSnapshot = nil
+        isAPILoadTestRunning = false
+        apiLoadTestTask?.cancel()
+        apiLoadTestTask = nil
         apiExecutionHistory = []
 
         let sanitized = APIStudioTabManager.sanitizedTabs(
@@ -1366,6 +1373,191 @@ extension AppState {
                 showBanner("Generated \(url.lastPathComponent) for \(framework.displayName)")
             } catch {
                 showBanner("Could not write test file: \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    // MARK: - API Load Testing
+
+    func startAPILoadTest(target: APILoadTestTarget, config rawConfig: APILoadTestConfig) {
+        guard let collection = apiCollections.first(where: { $0.id == target.collectionID }) else {
+            showBanner("Selected collection is no longer available for load testing.", isError: true)
+            return
+        }
+        let clampedConfig = rawConfig.clamped()
+        apiLoadTestConfig = clampedConfig
+        stopAPILoadTest()
+
+        let resolvedEnv = effectiveAPIEnvironment(for: collection).environment
+        let allCollections = apiCollections
+        let runToken = UUID()
+        apiActiveLoadRunToken = runToken
+        isAPILoadTestRunning = true
+        apiActiveLoadSnapshot = nil
+
+        final class WeakAppStateBox: @unchecked Sendable {
+            weak var value: AppState?
+            init(_ value: AppState?) { self.value = value }
+        }
+        let appBox = WeakAppStateBox(self)
+
+        apiLoadTestTask = Task {
+            let summary = await APILoadTestEngine.run(
+                collection: collection,
+                target: target,
+                environment: resolvedEnv,
+                availableCollections: allCollections,
+                config: clampedConfig
+            ) { snapshot in
+                Task { @MainActor in
+                    guard let strongSelf = appBox.value,
+                          strongSelf.apiActiveLoadRunToken == runToken,
+                          strongSelf.isAPILoadTestRunning else { return }
+                    strongSelf.apiActiveLoadSnapshot = snapshot
+                }
+            }
+
+            await MainActor.run {
+                guard let strongSelf = appBox.value,
+                      strongSelf.apiActiveLoadRunToken == runToken else { return }
+                strongSelf.isAPILoadTestRunning = false
+                strongSelf.apiLoadTestTask = nil
+                strongSelf.apiActiveLoadSnapshot = nil
+                if summary.totalRequests > 0 || !summary.wasAborted {
+                    strongSelf.recordAPILoadTestSummary(summary)
+                }
+                let rpsStr = String(format: "%.1f", summary.averageRPS)
+                let p95Str = String(format: "%.0f", summary.p95Ms)
+                if summary.wasAborted {
+                    strongSelf.showBanner("Load test stopped — \(summary.totalRequests) reqs (\(rpsStr) req/s, P95 \(p95Str) ms)")
+                } else {
+                    let slaLabel = summary.allThresholdsPassed ? "SLA Passed" : "SLA Failed"
+                    strongSelf.showBanner(
+                        "Load test complete (\(slaLabel)) — \(summary.totalRequests) reqs · \(rpsStr) req/s · P95 \(p95Str) ms",
+                        isError: !summary.allThresholdsPassed
+                    )
+                }
+            }
+        }
+    }
+
+    func stopAPILoadTest() {
+        apiLoadTestTask?.cancel()
+        apiLoadTestTask = nil
+        if isAPILoadTestRunning {
+            isAPILoadTestRunning = false
+        }
+    }
+
+    func recordAPILoadTestSummary(_ summary: APILoadTestSummary) {
+        apiSelectedLoadTestSummary = summary
+        apiLoadTestHistory.removeAll { $0.id == summary.id }
+        apiLoadTestHistory.insert(summary, at: 0)
+        if apiLoadTestHistory.count > 30 {
+            apiLoadTestHistory.removeLast(apiLoadTestHistory.count - 30)
+        }
+        apiStudioStore.saveLoadTestHistory(apiLoadTestHistory, workspaceRoot: workspace?.rootURL)
+    }
+
+    func deleteAPILoadTestSummary(id: UUID) {
+        apiLoadTestHistory.removeAll { $0.id == id }
+        if apiSelectedLoadTestSummary?.id == id {
+            apiSelectedLoadTestSummary = apiLoadTestHistory.first
+        }
+        apiStudioStore.saveLoadTestHistory(apiLoadTestHistory, workspaceRoot: workspace?.rootURL)
+    }
+
+    func clearAPILoadTestHistory(forCollectionID collectionID: UUID? = nil) {
+        if let collectionID {
+            apiLoadTestHistory.removeAll { $0.collectionID == collectionID }
+            if apiSelectedLoadTestSummary?.collectionID == collectionID {
+                apiSelectedLoadTestSummary = apiLoadTestHistory.first
+            }
+        } else {
+            apiLoadTestHistory.removeAll()
+            apiSelectedLoadTestSummary = nil
+        }
+        apiStudioStore.saveLoadTestHistory(apiLoadTestHistory, workspaceRoot: workspace?.rootURL)
+    }
+
+    func loadTestHistory(forCollectionID collectionID: UUID) -> [APILoadTestSummary] {
+        apiLoadTestHistory.filter { $0.collectionID == collectionID }
+    }
+
+    func previousLoadTestRun(before summary: APILoadTestSummary) -> APILoadTestSummary? {
+        let sameTarget = apiLoadTestHistory.filter {
+            $0.collectionID == summary.collectionID &&
+            $0.folderID == summary.folderID &&
+            $0.requestID == summary.requestID
+        }
+        guard let idx = sameTarget.firstIndex(where: { $0.id == summary.id }),
+              idx + 1 < sameTarget.count else {
+            return nil
+        }
+        return sameTarget[idx + 1]
+    }
+
+    func exportAPILoadTestHTML(_ summary: APILoadTestSummary, baseline: APILoadTestSummary? = nil) {
+        let diff = baseline.map { APILoadTestAnalytics.diff(current: summary, baseline: $0) }
+        let html = APILoadTestAnalytics.exportHTML(summary: summary, baselineDiff: diff)
+
+        let panel = NSSavePanel()
+        panel.title = "Export Load Test HTML Report"
+        panel.allowedContentTypes = [.html]
+        panel.nameFieldStringValue = "ceptra-load-report.html"
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try html.write(to: url, atomically: true, encoding: .utf8)
+                NSWorkspace.shared.open(url)
+                showBanner("Exported Load Test HTML report to \(url.lastPathComponent)")
+            } catch {
+                showBanner("Failed to export Load Test HTML: \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    func exportAPILoadTestCSV(_ summary: APILoadTestSummary) {
+        let csv = APILoadTestAnalytics.exportCSV(summary: summary)
+        let panel = NSSavePanel()
+        panel.title = "Export Load Test CSV Data"
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.nameFieldStringValue = "ceptra-load-report.csv"
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try csv.write(to: url, atomically: true, encoding: .utf8)
+                showBanner("Exported Load Test CSV to \(url.lastPathComponent)")
+            } catch {
+                showBanner("Failed to export Load Test CSV: \(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    func exportAPILoadTestK6Script(target: APILoadTestTarget, config: APILoadTestConfig) {
+        guard let collection = apiCollections.first(where: { $0.id == target.collectionID }) else { return }
+        let env = effectiveAPIEnvironment(for: collection).environment
+        let generated = APICodeGenerator.generateK6LoadTestScript(
+            for: collection,
+            target: target,
+            environment: env,
+            config: config
+        )
+
+        let panel = NSSavePanel()
+        panel.title = "Export Grafana k6 Load Test Script"
+        panel.allowedContentTypes = [.javaScript]
+        panel.nameFieldStringValue = generated.suggestedFileName
+        panel.canCreateDirectories = true
+        if let root = workspace?.rootURL {
+            panel.directoryURL = root
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try generated.content.write(to: url, atomically: true, encoding: .utf8)
+                showBanner("Exported k6 load test script to \(url.lastPathComponent)")
+            } catch {
+                showBanner("Failed to export k6 script: \(error.localizedDescription)", isError: true)
             }
         }
     }

@@ -20,6 +20,8 @@ struct APIStudioView: View {
     @State private var showingEnvironmentSheet: Bool = false
     @State private var showingImportCurlSheet: Bool = false
     @State private var showingRunHistorySheet: Bool = false
+    @State private var showingLoadTestSheet: Bool = false
+    @State private var loadTestSheetInitialTarget: APILoadTestTarget? = nil
     @State private var showingVariablesPopover: Bool = false
     @State private var variablesPopoverInitialSearch: String = ""
     @State private var snippetDraftText: String = ""
@@ -94,6 +96,10 @@ struct APIStudioView: View {
                     }
                 )
                 .environmentObject(appState)
+            }
+            .sheet(isPresented: $showingLoadTestSheet) {
+                APILoadTestSheet(initialTarget: loadTestSheetInitialTarget)
+                    .environmentObject(appState)
             }
             .sheet(item: $appState.pendingAPIImportPlan) { plan in
                 APIImportDuplicateResolutionSheet(plan: plan)
@@ -254,6 +260,10 @@ struct APIStudioView: View {
                         onRunFolder: {
                             showCollectionRunnerPane = true
                             appState.runAPICollection(collectionID: fctx.collection.id, folderID: fctx.folder.id)
+                        },
+                        onLoadTestFolder: {
+                            loadTestSheetInitialTarget = .folder(collectionID: fctx.collection.id, folderID: fctx.folder.id)
+                            showingLoadTestSheet = true
                         },
                         onAddRequest: {
                             expandedCollectionIDs.insert(fctx.collection.id)
@@ -422,6 +432,19 @@ struct APIStudioView: View {
             }
         } else {
             builtContent
+        }
+    }
+
+    private func currentLoadTestTarget() -> APILoadTestTarget? {
+        switch appState.apiSelectionTarget {
+        case .collection(let cid):
+            return .collection(collectionID: cid)
+        case .folder(let cid, let fid):
+            return .folder(collectionID: cid, folderID: fid)
+        case .request(let cid, let rid):
+            return .request(collectionID: cid, requestID: rid)
+        case .none:
+            return appState.apiCollections.first.map { .collection(collectionID: $0.id) }
         }
     }
 
@@ -826,6 +849,48 @@ struct APIStudioView: View {
             }
             .buttonStyle(.plain)
             .help("Open Collection Run History (\(appState.apiCollectionRunHistory.count) recorded runs)")
+
+            // Load Testing Studio button (shows live RPS when running, or saved load runs count)
+            Button {
+                loadTestSheetInitialTarget = currentLoadTestTarget()
+                showingLoadTestSheet = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "gauge.with.dots.needle.67percent")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(CeptraTheme.cyan)
+                    if appState.isAPILoadTestRunning, let snap = appState.apiActiveLoadSnapshot {
+                        Circle()
+                            .fill(CeptraTheme.cyan)
+                            .frame(width: 5.5, height: 5.5)
+                        Text("\(String(format: "%.0f", snap.currentRPS)) rps")
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(CeptraTheme.cyan)
+                    } else {
+                        Text("Load Test")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(CeptraTheme.textPrimary)
+                        if !appState.apiLoadTestHistory.isEmpty {
+                            Text("\(appState.apiLoadTestHistory.count)")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(CeptraTheme.textSecondary)
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(
+                    appState.isAPILoadTestRunning ? CeptraTheme.cyan.opacity(0.14) : CeptraTheme.hoverBG,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(appState.isAPILoadTestRunning ? CeptraTheme.cyan.opacity(0.55) : CeptraTheme.border, lineWidth: 1)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.apiCollections.isEmpty)
+            .help("Open API Load Testing Studio (Virtual Users, Ramp-Up/Spike/Peak/Target RPS, SLA Gates & k6 Export)")
 
             if let col = appState.selectedAPICollection {
                 Button {
@@ -1478,6 +1543,28 @@ struct APIStudioView: View {
                         .buttonStyle(.plain)
                         .keyboardShortcut(.return, modifiers: .command)
                         .help("Send Request (⌘↩)")
+
+                        Button {
+                            loadTestSheetInitialTarget = .request(collectionID: collection.id, requestID: request.id)
+                            showingLoadTestSheet = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "gauge.with.dots.needle.67percent")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("Load")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                            }
+                            .foregroundStyle(CeptraTheme.cyan)
+                            .padding(.horizontal, 10)
+                            .frame(height: 30)
+                            .background(CeptraTheme.cyan.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(CeptraTheme.cyan.opacity(0.35), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Run a Load Test against this request")
                     }
 
                     if request.url.contains("{{") || !request.queryParams.filter(\.isEnabled).isEmpty || !referencedVars.isEmpty {

@@ -259,6 +259,11 @@ final class AppState: ObservableObject {
     @Published var apiCollectionRunSummary: APICollectionRunSummary? = nil
     @Published var apiCollectionRunHistory: [APICollectionRunSummary] = []
     @Published var apiCollectionRunProgress: (completed: Int, total: Int)? = nil
+    @Published var apiLoadTestHistory: [APILoadTestSummary] = []
+    @Published var apiSelectedLoadTestSummary: APILoadTestSummary? = nil
+    @Published var apiActiveLoadSnapshot: APILoadTestSnapshot? = nil
+    @Published var apiLoadTestConfig: APILoadTestConfig = APILoadTestConfig()
+    @Published var isAPILoadTestRunning: Bool = false
     @Published var apiExecutionHistory: [APIExecutionResult] = []
     @Published var isAPIRunning: Bool = false
     @Published var apiRunOptions: APIRunOptions = APIRunOptions()
@@ -285,6 +290,8 @@ final class AppState: ObservableObject {
     let apiStudioStore = APIStudioStore()
     var apiExecutionTask: Task<Void, Never>? = nil
     var apiRequestExecutionTasks: [UUID: Task<Void, Never>] = [:]
+    var apiLoadTestTask: Task<Void, Never>? = nil
+    var apiActiveLoadRunToken: UUID? = nil
     let mobileDeviceBridge: any MobileDeviceTransport = MobileCLIDeviceBridge()
     var mobileRefreshTask: Task<Void, Never>? = nil
     var mobileUSBMonitorTask: Task<Void, Never>? = nil

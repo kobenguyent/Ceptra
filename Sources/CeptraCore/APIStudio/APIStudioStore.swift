@@ -89,6 +89,37 @@ public final class APIStudioStore: @unchecked Sendable {
         }
     }
 
+    public func loadHistoryStorageURL(forWorkspaceRoot rootURL: URL?) -> URL {
+        if let rootURL {
+            return rootURL
+                .appendingPathComponent(".ceptra", isDirectory: true)
+                .appendingPathComponent("api-studio", isDirectory: true)
+                .appendingPathComponent("load-history.json")
+        }
+        return fallbackDirectory.appendingPathComponent("global-load-history.json")
+    }
+
+    public func loadLoadTestHistory(workspaceRoot: URL?) -> [APILoadTestSummary] {
+        let url = loadHistoryStorageURL(forWorkspaceRoot: workspaceRoot)
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? decoder.decode([APILoadTestSummary].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    public func saveLoadTestHistory(_ runs: [APILoadTestSummary], workspaceRoot: URL?, maxRuns: Int = 30) {
+        let url = loadHistoryStorageURL(forWorkspaceRoot: workspaceRoot)
+        let capped = Array(runs.prefix(maxRuns))
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try encoder.encode(capped)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            // Non-fatal persistence error
+        }
+    }
+
     private static let maxPersistedBodyChars = 32_768
 
     private static func compactedForPersistence(_ summary: APICollectionRunSummary) -> APICollectionRunSummary {

@@ -796,7 +796,7 @@ public enum APIRequestRunner {
         return (summary, envUpdates, colUpdates)
     }
 
-    private static func findEntryIndex(
+    static func findEntryIndex(
         target: String,
         in entries: [(request: APIRequestItem, effectiveAuth: APIAuthConfig, folderPath: String)]
     ) -> Int? {
@@ -831,7 +831,7 @@ public enum APIRequestRunner {
         return nil
     }
 
-    private static func makeSubRequestHandler(
+    static func makeSubRequestHandler(
         currentCollectionID: UUID?,
         searchCollections: [APICollection],
         subRequestDepth: Int,
@@ -1123,7 +1123,7 @@ public enum APIRequestRunner {
 
     // MARK: - Formatting & URL Helpers
 
-    private static func applyScriptQueryString(from mutatedURL: String, onto resolvedBase: String, variables: [String: String]) -> String {
+    static func applyScriptQueryString(from mutatedURL: String, onto resolvedBase: String, variables: [String: String]) -> String {
         let baseHashParts = resolvedBase.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
         let baseWithoutHash = String(baseHashParts.first ?? "")
         let baseFragment = baseHashParts.count > 1 ? "#" + String(baseHashParts[1]) : ""
@@ -1152,7 +1152,7 @@ public enum APIRequestRunner {
         return basePathOnly + (resolvedQuery.isEmpty ? "" : "?\(resolvedQuery)") + baseFragment
     }
 
-    private static func buildFinalURLString(base: String, queryParams: [APIKeyValueItem]) -> String {
+    static func buildFinalURLString(base: String, queryParams: [APIKeyValueItem]) -> String {
         guard !queryParams.isEmpty else { return base }
         if var comps = URLComponents(string: base) {
             var existing = comps.queryItems ?? []
@@ -1167,13 +1167,13 @@ public enum APIRequestRunner {
         return APIFormatCodec.composeRawURL(baseURL: base, queryParams: queryParams)
     }
 
-    private static func formEncode(_ value: String) -> String {
+    static func formEncode(_ value: String) -> String {
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._~")
         return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 
-    private static func parseCookies(from response: HTTPURLResponse, url: URL) -> [APICookieItem] {
+    static func parseCookies(from response: HTTPURLResponse, url: URL) -> [APICookieItem] {
         guard let fields = response.allHeaderFields as? [String: String] else { return [] }
         let cookies = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
         return cookies.map { c in
@@ -1191,7 +1191,7 @@ public enum APIRequestRunner {
         }
     }
 
-    private static func isLikelyBinary(contentType: String, data: Data) -> Bool {
+    static func isLikelyBinary(contentType: String, data: Data) -> Bool {
         if contentType.hasPrefix("image/") || contentType.hasPrefix("audio/") || contentType.hasPrefix("video/")
             || contentType.contains("pdf") || contentType.contains("zip") || contentType.contains("octet-stream") {
             return true

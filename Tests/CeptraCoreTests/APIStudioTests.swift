@@ -2188,4 +2188,244 @@ final class APIStudioTests: XCTestCase {
         XCTAssertTrue(loaded[0].results[0].responseBody.contains("truncated in run history"))
         XCTAssertLessThan(loaded[0].results[0].responseBody.count, 35_000)
     }
+
+    func testLoadTestingEngineHistogramProfilesDataK6AndPersistence() async throws {
+        // 1. Precision Latency Histogram accuracy & merging
+        var histA = APILoadLatencyHistogram()
+        for ms in 1...100 { histA.record(ms) }
+        XCTAssertEqual(histA.count, 100)
+        XCTAssertEqual(histA.minMs, 1)
+        XCTAssertEqual(histA.maxMs, 100)
+        XCTAssertEqual(histA.avgMs, 50.5, accuracy: 0.01)
+        XCTAssertEqual(histA.percentile(0.50), 50.5, accuracy: 1.5)
+        XCTAssertEqual(histA.percentile(0.95), 95.5, accuracy: 1.5)
+        XCTAssertEqual(histA.percentile(0.99), 99.5, accuracy: 1.5)
+
+        var histB = APILoadLatencyHistogram()
+        histB.record(450)
+        histB.record(1800)
+        histA.merge(histB)
+        XCTAssertEqual(histA.count, 102)
+        XCTAssertEqual(histA.maxMs, 1800)
+        XCTAssertFalse(histA.distributionBuckets().isEmpty)
+
+        // 2. Load profile VU scheduling curves
+        let rampCfg = APILoadTestConfig(profile: .rampUp, virtualUsers: 20, initialVirtualUsers: 2, durationSeconds: 20, rampDurationSeconds: 10)
+        XCTAssertEqual(rampCfg.desiredVUs(atElapsedSeconds: 0), 2)
+        XCTAssertEqual(rampCfg.desiredVUs(atElapsedSeconds: 5), 11)
+        XCTAssertEqual(rampCfg.desiredVUs(atElapsedSeconds: 12), 20)
+        XCTAssertFalse(rampCfg.previewCurvePoints().isEmpty)
+
+        let spikeCfg = APILoadTestConfig(profile: .spike, virtualUsers: 50, initialVirtualUsers: 4, durationSeconds: 30, spikeStartSeconds: 10, spikeDurationSeconds: 5)
+        XCTAssertEqual(spikeCfg.desiredVUs(atElapsedSeconds: 5), 4)
+        XCTAssertEqual(spikeCfg.desiredVUs(atElapsedSeconds: 12), 50)
+        XCTAssertEqual(spikeCfg.desiredVUs(atElapsedSeconds: 20), 4)
+
+        let peakCfg = APILoadTestConfig(profile: .peak, virtualUsers: 30, initialVirtualUsers: 2, durationSeconds: 30, rampDurationSeconds: 10)
+        XCTAssertEqual(peakCfg.desiredVUs(atElapsedSeconds: 0), 2)
+        XCTAssertEqual(peakCfg.desiredVUs(atElapsedSeconds: 15), 30)
+        XCTAssertEqual(peakCfg.desiredVUs(atElapsedSeconds: 30), 2)
+
+        // 3. CSV & JSON iterationData parsing
+        let csvRaw = #"""
+        userId,role,note
+        u1,admin,"hello, world"
+        u2,viewer,"quoted ""ok"""
+        """#
+        let csvParsed = APILoadDataParser.parseCSV(csvRaw)
+        XCTAssertEqual(csvParsed.columns, ["userId", "role", "note"])
+        XCTAssertEqual(csvParsed.rows.count, 2)
+        XCTAssertEqual(csvParsed.rows[0]["note"], "hello, world")
+        XCTAssertEqual(csvParsed.rows[1]["note"], "quoted \"ok\"")
+
+        let jsonParsed = try APILoadDataParser.parseJSON(#"[{"id":1,"active":true},{"id":2,"active":false}]"#)
+        XCTAssertEqual(jsonParsed.rows.count, 2)
+        XCTAssertEqual(jsonParsed.rows[0]["id"], "1")
+        XCTAssertEqual(jsonParsed.rows[1]["active"], "false")
+
+        // 4. Live concurrent load test against threaded localhost HTTP server
+        let pythonExec = "/usr/bin/python3"
+        guard FileManager.default.isExecutableFile(atPath: pythonExec) else { return }
+
+        let serverScript = #"""
+        import http.server, json, socketserver
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *args): pass
+            def do_GET(self):
+                if self.path.startswith("/fail"):
+                    body = b'{"error":"simulated failure"}'
+                    self.send_response(503)
+                else:
+                    body = json.dumps({
+                        "ok": True,
+                        "path": self.path,
+                        "hdr": self.headers.get("X-Load-Test", "")
+                    }).encode("utf-8")
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        class ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        srv = ThreadedServer(("127.0.0.1", 0), Handler)
+        print(srv.server_address[1], flush=True)
+        srv.serve_forever()
+        """#
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pythonExec)
+        proc.arguments = ["-u", "-c", serverScript]
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = Pipe()
+        try proc.run()
+        defer { proc.terminate() }
+
+        var portBuf = Data()
+        while true {
+            let chunk = outPipe.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            portBuf.append(chunk)
+            if portBuf.contains(10) { break }
+        }
+        let port = try XCTUnwrap(Int((String(data: portBuf, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)))
+
+        let okReq = APIRequestItem(
+            name: "Get User",
+            method: .get,
+            url: "{{baseUrl}}/users/{{userId}}",
+            assertions: [
+                APIAssertionRule(target: .statusCode, op: .equals, expectedValue: "200"),
+                APIAssertionRule(target: .jsonPath, property: "$.hdr", op: .equals, expectedValue: "ceptra-root")
+            ],
+            postResponseScript: #"""
+            pm.test("iterationData userId populated", () => {
+              const uid = pm.iterationData.get("userId");
+              pm.expect(uid).to.be.a("string");
+              pm.expect(pm.response.json().path).to.include(uid);
+            });
+            """#
+        )
+        let failReq = APIRequestItem(
+            name: "Flaky Endpoint",
+            method: .get,
+            url: "{{baseUrl}}/fail"
+        )
+        let collection = APICollection(
+            name: "Load Suite",
+            headers: [APIKeyValueItem(key: "X-Load-Test", value: "ceptra-root")],
+            requests: [okReq, failReq]
+        )
+        let env = APIEnvironment(
+            name: "Localhost",
+            variables: [APIEnvironmentVariable(key: "baseUrl", initialValue: "http://127.0.0.1:\(port)")]
+        )
+
+        final class SnapshotCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var count = 0
+            func bump() { lock.lock(); count += 1; lock.unlock() }
+        }
+        let snapCounter = SnapshotCounter()
+
+        // 4a. Closed-model multi-VU load test (with scripts, assertions, and iterationData)
+        let loadCfg = APILoadTestConfig(
+            profile: .fixed,
+            virtualUsers: 4,
+            durationSeconds: 3,
+            connectionMode: .sharedPool,
+            runScripts: true,
+            runAssertions: true,
+            thresholds: [
+                APILoadThreshold(metric: .p95Ms, op: .lessThan, targetValue: 5000),
+                APILoadThreshold(metric: .errorRatePercent, op: .lessThan, targetValue: 5.0)
+            ]
+        )
+        let summary = await APILoadTestEngine.run(
+            collection: collection,
+            target: .collection(collectionID: collection.id),
+            environment: env,
+            config: loadCfg,
+            dataRows: csvParsed.rows
+        ) { _ in
+            snapCounter.bump()
+        }
+
+        XCTAssertGreaterThan(summary.totalRequests, 4)
+        XCTAssertGreaterThan(summary.successCount, 2)
+        XCTAssertGreaterThan(summary.errorCount, 2)
+        XCTAssertEqual(summary.endpointMetrics.count, 2)
+        let okMetrics = try XCTUnwrap(summary.endpointMetrics.first(where: { $0.requestID == okReq.id }))
+        XCTAssertEqual(okMetrics.errorCount, 0)
+        XCTAssertGreaterThan(okMetrics.assertionPassedCount, 0)
+        let failMetrics = try XCTUnwrap(summary.endpointMetrics.first(where: { $0.requestID == failReq.id }))
+        XCTAssertEqual(failMetrics.statusCodeCounts[503], failMetrics.totalRequests)
+        XCTAssertFalse(summary.failureSamples.isEmpty)
+        XCTAssertGreaterThan(snapCounter.count, 0)
+        XCTAssertFalse(summary.allThresholdsPassed) // 50% error rate fails < 5% SLA gate
+
+        // 4b. Open-model constantArrivalRate against single healthy endpoint (should pass SLA!)
+        let openCfg = APILoadTestConfig(
+            profile: .constantArrivalRate,
+            virtualUsers: 8,
+            targetRPS: 20,
+            durationSeconds: 3,
+            connectionMode: .sharedPool,
+            runScripts: false,
+            runAssertions: true,
+            thresholds: [
+                APILoadThreshold(metric: .p95Ms, op: .lessThan, targetValue: 2000),
+                APILoadThreshold(metric: .errorRatePercent, op: .lessThan, targetValue: 1.0)
+            ]
+        )
+        let openSummary = await APILoadTestEngine.run(
+            collection: collection,
+            target: .request(collectionID: collection.id, requestID: okReq.id),
+            environment: env,
+            config: openCfg,
+            dataRows: csvParsed.rows
+        )
+        XCTAssertGreaterThan(openSummary.totalRequests, 10)
+        XCTAssertEqual(openSummary.errorCount, 0)
+        XCTAssertTrue(openSummary.allThresholdsPassed)
+
+        // 5. Baseline diff, HTML/CSV reports & Grafana k6 script generation
+        let diff = APILoadTestAnalytics.diff(current: openSummary, baseline: summary)
+        XCTAssertLessThan(diff.errorRateDeltaPercent, 0)
+        let html = APILoadTestAnalytics.exportHTML(summary: openSummary, baselineDiff: diff)
+        XCTAssertTrue(html.contains("SLA PASSED"))
+        XCTAssertTrue(html.contains("Get User"))
+        let csvReport = APILoadTestAnalytics.exportCSV(summary: openSummary)
+        XCTAssertTrue(csvReport.contains("Section,Method,Endpoint"))
+
+        let k6 = APICodeGenerator.generateK6LoadTestScript(
+            for: collection,
+            target: .collection(collectionID: collection.id),
+            environment: env,
+            config: openCfg
+        )
+        XCTAssertTrue(k6.suggestedFileName.hasSuffix("_load_test.js"))
+        XCTAssertTrue(k6.content.contains("constant-arrival-rate"))
+        XCTAssertTrue(k6.content.contains("http_req_duration"))
+        XCTAssertTrue(k6.content.contains("X-Load-Test"))
+
+        // 6. Sidecar load-history.json persistence round-trip
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ceptra-load-hist-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = APIStudioStore(fallbackDirectory: tmpDir)
+        store.saveLoadTestHistory([openSummary, summary], workspaceRoot: tmpDir)
+        let loadedHistory = store.loadLoadTestHistory(workspaceRoot: tmpDir)
+        XCTAssertEqual(loadedHistory.count, 2)
+        XCTAssertEqual(loadedHistory[0].id, openSummary.id)
+        XCTAssertEqual(loadedHistory[0].requestID, okReq.id)
+        XCTAssertEqual(loadedHistory[1].id, summary.id)
+    }
 }

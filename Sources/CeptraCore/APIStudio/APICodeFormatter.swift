@@ -63,6 +63,7 @@ public enum APICodeLanguage: String, CaseIterable, Identifiable, Sendable {
         case .curl: return .curl
         case .codeceptJS, .playwrightTS: return .typescript
         case .playwrightPython: return .python
+        case .k6: return .javascript
         }
     }
 }

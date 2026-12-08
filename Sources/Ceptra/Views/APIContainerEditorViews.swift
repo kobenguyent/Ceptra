@@ -941,6 +941,7 @@ struct APICollectionEditorView: View {
         case variables = "Variables"
         case scripts = "Scripts"
         case runs = "Runs"
+        case loadTest = "Load Test"
         var id: String { rawValue }
     }
 
@@ -1151,6 +1152,12 @@ struct APICollectionEditorView: View {
                     }
                 )
                 .environmentObject(appState)
+            case .loadTest:
+                APILoadTestWorkspace(
+                    scopedCollectionID: collection.id,
+                    initialTarget: .collection(collectionID: collection.id)
+                )
+                .environmentObject(appState)
             }
         }
         .background(CeptraTheme.canvasBG)
@@ -1170,6 +1177,9 @@ struct APICollectionEditorView: View {
             return collection.hasScripts ? "•" : nil
         case .runs:
             let n = appState.collectionRunHistory(forCollectionID: collection.id).count
+            return n > 0 ? "\(n)" : nil
+        case .loadTest:
+            let n = appState.loadTestHistory(forCollectionID: collection.id).count
             return n > 0 ? "\(n)" : nil
         }
     }
@@ -1570,6 +1580,7 @@ struct APIFolderEditorView: View {
     let inheritedHeaders: [APIInheritedHeader]
     let onSelectCollection: () -> Void
     let onRunFolder: () -> Void
+    var onLoadTestFolder: (() -> Void)? = nil
     let onAddRequest: () -> Void
     let onAddSubfolder: () -> Void
 
@@ -1651,6 +1662,30 @@ struct APIFolderEditorView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+
+                    if let onLoadTestFolder {
+                        Button {
+                            onLoadTestFolder()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "gauge.with.dots.needle.67percent")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text("Load Test")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .foregroundStyle(CeptraTheme.cyan)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(CeptraTheme.cyan.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(CeptraTheme.cyan.opacity(0.35), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(folder.totalRequestCount == 0)
+                        .help("Run a performance load test on this folder")
+                    }
 
                     Button {
                         onRunFolder()

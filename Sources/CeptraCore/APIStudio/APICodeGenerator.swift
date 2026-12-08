@@ -5,12 +5,13 @@ public enum APICodeSnippetLanguage: String, CaseIterable, Identifiable, Sendable
     case codeceptJS = "CodeceptJS"
     case playwrightTS = "Playwright (TS)"
     case playwrightPython = "Playwright (Python)"
+    case k6 = "k6"
 
     public var id: String { rawValue }
 }
 
-/// Generates runnable cURL, CodeceptJS REST, Playwright TypeScript, and Playwright Python
-/// snippets and full automated test files directly from API Studio requests & collections.
+/// Generates runnable cURL, CodeceptJS REST, Playwright TypeScript, Playwright Python,
+/// and Grafana k6 load test scripts directly from API Studio requests & collections.
 public enum APICodeGenerator {
 
     public static func snippet(
@@ -29,6 +30,8 @@ public enum APICodeGenerator {
             return generatePlaywrightTSSnippet(request: request, effectiveAuth: effectiveAuth, variables: variables, inheritedHeaders: inheritedHeaders)
         case .playwrightPython:
             return generatePlaywrightPythonSnippet(request: request, effectiveAuth: effectiveAuth, variables: variables, inheritedHeaders: inheritedHeaders)
+        case .k6:
+            return generateK6SingleRequestSnippet(request: request, effectiveAuth: effectiveAuth, variables: variables, inheritedHeaders: inheritedHeaders)
         }
     }
 
@@ -294,6 +297,235 @@ public enum APICodeGenerator {
             lines.append("assert response.status == \(statusRule.expectedValue)")
         } else {
             lines.append("expect(response).to_be_ok()")
+        }
+        return lines
+    }
+
+    // MARK: - Grafana k6 Load Test Script Generator
+
+    private static func generateK6SingleRequestSnippet(
+        request: APIRequestItem,
+        effectiveAuth: APIAuthConfig,
+        variables: [String: String],
+        inheritedHeaders: [APIKeyValueItem] = []
+    ) -> String {
+        let reqLines = generateK6RequestLines(
+            request: request,
+            effectiveAuth: effectiveAuth,
+            variables: variables,
+            inheritedHeaders: inheritedHeaders,
+            varPrefix: "res"
+        )
+        return """
+        import http from 'k6/http';
+        import { check, sleep } from 'k6';
+
+        export const options = {
+          vus: 20,
+          duration: '30s',
+          thresholds: {
+            http_req_duration: ['p(95)<500'],
+            http_req_failed: ['rate<0.01'],
+          },
+        };
+
+        export default function () {
+        \(reqLines.map { "  \($0)" }.joined(separator: "\n"))
+          sleep(0.1);
+        }
+        """
+    }
+
+    /// Generates a full runnable Grafana k6 load test script mirroring the user's Ceptra load test config.
+    public static func generateK6LoadTestScript(
+        for collection: APICollection,
+        target: APILoadTestTarget,
+        environment: APIEnvironment?,
+        config rawConfig: APILoadTestConfig
+    ) -> (suggestedFileName: String, content: String) {
+        let cfg = rawConfig.clamped()
+        let vars = APIVariableResolver.mergedVariables(collection: collection, environment: environment)
+        let entries: [(request: APIRequestItem, effectiveAuth: APIAuthConfig, folderPath: String)]
+        let title: String
+        switch target {
+        case .collection:
+            entries = collection.flattenedRequests()
+            title = collection.name
+        case .folder(_, let fid):
+            if let folder = collection.folder(withID: fid) {
+                let baseAuth = collection.auth.kind == .inherit ? APIAuthConfig.none : collection.auth
+                entries = folder.flattenedRequests(inheritedAuth: baseAuth)
+                title = "\(collection.name) / \(folder.name)"
+            } else {
+                entries = []
+                title = collection.name
+            }
+        case .request(_, let rid):
+            if let match = collection.flattenedRequests().first(where: { $0.request.id == rid }) {
+                entries = [match]
+                title = match.request.name
+            } else {
+                entries = []
+                title = collection.name
+            }
+        }
+
+        // Build k6 options block for the selected load profile
+        var optionLines: [String] = []
+        switch cfg.profile {
+        case .fixed:
+            optionLines.append("  vus: \(cfg.virtualUsers),")
+            optionLines.append("  duration: '\(cfg.durationSeconds)s',")
+        case .rampUp:
+            let hold = max(0, cfg.durationSeconds - cfg.rampDurationSeconds)
+            optionLines.append("  stages: [")
+            optionLines.append("    { duration: '\(cfg.rampDurationSeconds)s', target: \(cfg.virtualUsers) },")
+            if hold > 0 {
+                optionLines.append("    { duration: '\(hold)s', target: \(cfg.virtualUsers) },")
+            }
+            optionLines.append("  ],")
+        case .spike:
+            let afterSpike = max(0, cfg.durationSeconds - cfg.spikeStartSeconds - cfg.spikeDurationSeconds)
+            optionLines.append("  stages: [")
+            optionLines.append("    { duration: '\(cfg.spikeStartSeconds)s', target: \(cfg.initialVirtualUsers) },")
+            optionLines.append("    { duration: '1s', target: \(cfg.virtualUsers) },")
+            optionLines.append("    { duration: '\(max(1, cfg.spikeDurationSeconds - 1))s', target: \(cfg.virtualUsers) },")
+            if afterSpike > 0 {
+                optionLines.append("    { duration: '1s', target: \(cfg.initialVirtualUsers) },")
+                optionLines.append("    { duration: '\(max(1, afterSpike - 1))s', target: \(cfg.initialVirtualUsers) },")
+            }
+            optionLines.append("  ],")
+        case .peak:
+            let ramp = min(cfg.rampDurationSeconds, max(1, cfg.durationSeconds / 3))
+            let hold = max(1, cfg.durationSeconds - ramp * 2)
+            optionLines.append("  stages: [")
+            optionLines.append("    { duration: '\(ramp)s', target: \(cfg.virtualUsers) },")
+            optionLines.append("    { duration: '\(hold)s', target: \(cfg.virtualUsers) },")
+            optionLines.append("    { duration: '\(ramp)s', target: \(cfg.initialVirtualUsers) },")
+            optionLines.append("  ],")
+        case .constantArrivalRate:
+            optionLines.append("  scenarios: {")
+            optionLines.append("    target_rps: {")
+            optionLines.append("      executor: 'constant-arrival-rate',")
+            optionLines.append("      rate: \(Int(cfg.targetRPS.rounded())),")
+            optionLines.append("      timeUnit: '1s',")
+            optionLines.append("      duration: '\(cfg.durationSeconds)s',")
+            optionLines.append("      preAllocatedVUs: \(min(cfg.virtualUsers, max(1, cfg.virtualUsers / 2))),")
+            optionLines.append("      maxVUs: \(cfg.virtualUsers),")
+            optionLines.append("    },")
+            optionLines.append("  },")
+        }
+
+        // Map SLA thresholds to k6 threshold expressions
+        var durationExprs: [String] = []
+        var failedExprs: [String] = []
+        var reqsExprs: [String] = []
+        for rule in cfg.thresholds where rule.isEnabled {
+            let valStr = rule.targetValue.truncatingRemainder(dividingBy: 1) == 0
+                ? String(format: "%.0f", rule.targetValue)
+                : String(format: "%.4f", rule.targetValue)
+            switch rule.metric {
+            case .p95Ms:
+                durationExprs.append("'p(95)\(rule.op.rawValue)\(valStr)'")
+            case .p99Ms:
+                durationExprs.append("'p(99)\(rule.op.rawValue)\(valStr)'")
+            case .avgMs:
+                durationExprs.append("'avg\(rule.op.rawValue)\(valStr)'")
+            case .errorRatePercent:
+                let rateVal = String(format: "%.4f", rule.targetValue / 100.0)
+                failedExprs.append("'rate\(rule.op.rawValue)\(rateVal)'")
+            case .minRPS:
+                reqsExprs.append("'rate\(rule.op.rawValue)\(valStr)'")
+            }
+        }
+        if !durationExprs.isEmpty || !failedExprs.isEmpty || !reqsExprs.isEmpty {
+            optionLines.append("  thresholds: {")
+            if !durationExprs.isEmpty {
+                optionLines.append("    http_req_duration: [\(durationExprs.joined(separator: ", "))],")
+            }
+            if !failedExprs.isEmpty {
+                optionLines.append("    http_req_failed: [\(failedExprs.joined(separator: ", "))],")
+            }
+            if !reqsExprs.isEmpty {
+                optionLines.append("    http_reqs: [\(reqsExprs.joined(separator: ", "))],")
+            }
+            optionLines.append("  },")
+        }
+
+        var bodyLines: [String] = []
+        for (idx, entry) in entries.enumerated() {
+            let inherited = collection.inheritedEffectiveHeaders(forRequestID: entry.request.id)
+            let label = entry.folderPath.isEmpty ? entry.request.name : "\(entry.folderPath) / \(entry.request.name)"
+            bodyLines.append("  group('\(escapeSQ(label))', () => {")
+            for line in generateK6RequestLines(
+                request: entry.request,
+                effectiveAuth: entry.effectiveAuth,
+                variables: vars,
+                inheritedHeaders: inherited,
+                varPrefix: "res\(idx + 1)"
+            ) {
+                bodyLines.append("    \(line)")
+            }
+            bodyLines.append("  });")
+            if idx + 1 < entries.count {
+                bodyLines.append("")
+            }
+        }
+        if cfg.thinkTimeMs > 0 {
+            let secs = String(format: "%.3f", Double(cfg.thinkTimeMs) / 1000.0)
+            bodyLines.append("  sleep(\(secs));")
+        }
+
+        let content = """
+        // Generated by Ceptra API Studio — Load Test Export for Grafana k6
+        // Target: \(title) | Profile: \(cfg.profile.displayName)
+        // Run locally: k6 run \(slugify(title))_load_test.js
+        import http from 'k6/http';
+        import { check, group, sleep } from 'k6';
+
+        export const options = {
+        \(optionLines.joined(separator: "\n"))
+        };
+
+        export default function () {
+        \(bodyLines.joined(separator: "\n"))
+        }
+        """
+        return ("\(slugify(title))_load_test.js", content)
+    }
+
+    private static func generateK6RequestLines(
+        request: APIRequestItem,
+        effectiveAuth: APIAuthConfig,
+        variables: [String: String],
+        inheritedHeaders: [APIKeyValueItem],
+        varPrefix: String
+    ) -> [String] {
+        let ctx = resolvedContext(request: request, effectiveAuth: effectiveAuth, variables: variables, inheritedHeaders: inheritedHeaders)
+        let method = request.method.rawValue.lowercased()
+        let paramsLiteral = ctx.headers.isEmpty
+            ? "{ tags: { name: '\(escapeSQ(request.name))' } }"
+            : "{ headers: \(jsObjectLiteral(ctx.headers)), tags: { name: '\(escapeSQ(request.name))' } }"
+
+        var lines: [String] = []
+        if let body = ctx.body, request.method == .post || request.method == .put || request.method == .patch {
+            if request.body.mode == .json || request.body.mode == .graphql {
+                lines.append("const \(varPrefix) = http.\(method)('\(escapeSQ(ctx.url))', JSON.stringify(\(body)), \(paramsLiteral));")
+            } else {
+                lines.append("const \(varPrefix) = http.\(method)('\(escapeSQ(ctx.url))', '\(escapeSQ(body))', \(paramsLiteral));")
+            }
+        } else if request.method == .delete && ctx.body != nil {
+            lines.append("const \(varPrefix) = http.del('\(escapeSQ(ctx.url))', '\(escapeSQ(ctx.body ?? ""))', \(paramsLiteral));")
+        } else if request.method == .delete {
+            lines.append("const \(varPrefix) = http.del('\(escapeSQ(ctx.url))', null, \(paramsLiteral));")
+        } else {
+            lines.append("const \(varPrefix) = http.\(method)('\(escapeSQ(ctx.url))', \(paramsLiteral));")
+        }
+
+        if let statusRule = request.assertions.first(where: { $0.isEnabled && $0.target == .statusCode && $0.op == .equals }) {
+            lines.append("check(\(varPrefix), { 'status is \(statusRule.expectedValue)': (r) => r.status === \(statusRule.expectedValue) });")
+        } else {
+            lines.append("check(\(varPrefix), { 'status is 2xx': (r) => r.status >= 200 && r.status < 300 });")
         }
         return lines
     }
