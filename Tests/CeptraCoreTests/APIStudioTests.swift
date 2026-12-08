@@ -1790,4 +1790,226 @@ final class APIStudioTests: XCTestCase {
         XCTAssertNil(run.collectionUpdates["token"])
         XCTAssertTrue(first.collectionUnsets.contains("token"))
     }
+
+    // MARK: - 15. `pm.execution.*` (`location`, `location.current`, `skipRequest`, `setNextRequest`, `runRequest`)
+
+    func testPMExecutionLocationSkipSetNextRequestLoopAndRunRequest() async throws {
+        let pythonExec = "/usr/bin/python3"
+        guard FileManager.default.isExecutableFile(atPath: pythonExec) else {
+            throw XCTSkip("python3 not installed on host")
+        }
+
+        // Localhost server records every hit path so we can assert skipped requests NEVER hit the wire!
+        let serverScript = #"""
+        import http.server, json
+        hits = []
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_GET(self):
+                if self.path == "/hits":
+                    body = json.dumps({"hits": hits}).encode("utf-8")
+                else:
+                    hits.append(self.path)
+                    if self.path.startswith("/auth"):
+                        role = self.headers.get("X-Role", "")
+                        body = json.dumps({"token": "subreq-tok-" + role}).encode("utf-8")
+                    else:
+                        body = json.dumps({"path": self.path, "auth": self.headers.get("Authorization", "")}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        print(srv.server_address[1], flush=True)
+        srv.serve_forever()
+        """#
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pythonExec)
+        proc.arguments = ["-u", "-c", serverScript]
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = Pipe()
+        try proc.run()
+        defer { proc.terminate() }
+
+        var portBuf = Data()
+        while true {
+            let chunk = outPipe.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            portBuf.append(chunk)
+            if portBuf.contains(10) { break }
+        }
+        let port = try XCTUnwrap(Int((String(data: portBuf, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)))
+
+        // Helper saved request invoked via `pm.execution.runRequest(...)` (both by name and by UUID with variable overrides!)
+        let authHelperID = UUID()
+        let authHelperReq = APIRequestItem(
+            id: authHelperID,
+            name: "Helper Auth",
+            method: .get,
+            url: "{{baseUrl}}/auth",
+            headers: [APIKeyValueItem(key: "X-Role", value: "{{role}}")],
+            postResponseScript: #"""
+            pm.collectionVariables.set('subReqToken', pm.response.json().token);
+            """#
+        )
+
+        // 1. Step 1: verifies hierarchical `pm.execution.location` + `.current`, calls `await pm.execution.runRequest(...)`
+        //    with variable override `{ role: 'admin' }`, verifies sub-request's `pm.collectionVariables.set` propagated,
+        //    and jumps directly to "Step 3 (Loop)" via `pm.execution.setNextRequest`, skipping "Step 2 (Should Skip)"!
+        let step1 = APIRequestItem(
+            name: "Step 1 (Entry)",
+            method: .get,
+            url: "{{baseUrl}}/step1",
+            headers: [APIKeyValueItem(key: "Authorization", value: "Bearer {{subReqToken}}")],
+            preRequestScript: #"""
+            pm.test('pm.execution.location reflects Collection -> Folder -> Request and current scope', () => {
+              pm.expect(pm.execution.location).to.eql(['Workflow Suite', 'Main Flow', 'Step 1 (Entry)']);
+              pm.expect(pm.execution.location.current).to.equal('Step 1 (Entry)');
+              pm.expect(pm.collectionVariables.get('colScopeSeen')).to.equal('Workflow Suite');
+              pm.expect(pm.collectionVariables.get('folderScopeSeen')).to.equal('Main Flow');
+            });
+
+            const authRes = await pm.execution.runRequest('Helper Auth', { variables: { role: 'admin' } });
+            pm.expect(authRes.code).to.equal(200);
+            pm.expect(authRes.json().token).to.equal('subreq-tok-admin');
+            pm.expect(pm.collectionVariables.get('subReqToken')).to.equal('subreq-tok-admin');
+            """#,
+            postResponseScript: #"""
+            pm.test('Step 1 sent token propagated from pm.execution.runRequest', () => {
+              pm.expect(pm.response.json().auth).to.equal('Bearer subreq-tok-admin');
+            });
+            pm.execution.setNextRequest('Step 2 (SkipMe)');
+            """#
+        )
+
+        // 2. Step 2: calls `pm.execution.skipRequest()` in pre-request (MUST NOT hit /step2 on server!)
+        //    and routes next to "Step 3 (Loop)"!
+        let step2Skip = APIRequestItem(
+            name: "Step 2 (SkipMe)",
+            method: .get,
+            url: "{{baseUrl}}/step2-must-not-hit",
+            preRequestScript: #"""
+            pm.execution.skipRequest();
+            pm.execution.setNextRequest('Step 3 (Loop)');
+            """#,
+            postResponseScript: #"""
+            pm.collectionVariables.set('postRanWhenSkipped', 'BAD');
+            """#
+        )
+
+        // 3. Step 3: loops itself once using `pm.execution.setNextRequest(pm.execution.location.current)`, then stops with `setNextRequest(null)`
+        //    so "Step 4 (Unreachable)" never executes!
+        let step3Loop = APIRequestItem(
+            name: "Step 3 (Loop)",
+            method: .get,
+            url: "{{baseUrl}}/step3/{{attempt}}",
+            preRequestScript: #"""
+            const nextAttempt = Number(pm.collectionVariables.get('attempt') || 0) + 1;
+            pm.collectionVariables.set('attempt', nextAttempt);
+            """#,
+            postResponseScript: #"""
+            const attempt = Number(pm.collectionVariables.get('attempt'));
+            if (attempt < 2) {
+              pm.execution.setNextRequest(pm.execution.location.current);
+            } else {
+              pm.execution.setNextRequest(null);
+            }
+            """#
+        )
+
+        let step4Unreachable = APIRequestItem(
+            name: "Step 4 (Unreachable)",
+            method: .get,
+            url: "{{baseUrl}}/step4-must-not-hit"
+        )
+
+        let mainFolder = APIFolder(
+            name: "Main Flow",
+            preRequestScript: #"""
+            pm.collectionVariables.set('folderScopeSeen', pm.execution.location.current);
+            """#,
+            requests: [step1, step2Skip, step3Loop, step4Unreachable]
+        )
+
+        let helperFolder = APIFolder(
+            name: "Helpers",
+            requests: [authHelperReq]
+        )
+
+        let col = APICollection(
+            name: "Workflow Suite",
+            variables: [
+                APIKeyValueItem(key: "baseUrl", value: "http://127.0.0.1:\(port)")
+            ],
+            preRequestScript: #"""
+            pm.collectionVariables.set('colScopeSeen', pm.execution.location.current);
+            """#,
+            folders: [mainFolder, helperFolder]
+        )
+
+        // Run ONLY "Main Flow" folder while passing full `col` as context -> `Helper Auth` in sibling folder is still resolvable!
+        let run = await APIRequestRunner.runCollection(col, folderID: mainFolder.id, environment: nil)
+
+        // Expected sequence: Step 1 -> Step 2 (skipped) -> Step 3 (attempt 1) -> Step 3 (attempt 2, stops on null)
+        XCTAssertEqual(run.summary.results.map(\.requestName), [
+            "Step 1 (Entry)",
+            "Step 2 (SkipMe)",
+            "Step 3 (Loop)",
+            "Step 3 (Loop)"
+        ])
+        XCTAssertEqual(run.summary.passedCount, 3)
+        XCTAssertEqual(run.summary.skippedCount, 1)
+        XCTAssertEqual(run.summary.failedCount, 0)
+        XCTAssertTrue(run.summary.results[1].isSkipped)
+        XCTAssertNil(run.summary.results[1].statusCode)
+        XCTAssertNil(run.collectionUpdates["postRanWhenSkipped"])
+        XCTAssertEqual(run.collectionUpdates["attempt"], "2")
+
+        // Verify all assertions passed in Step 1
+        for a in run.summary.results[0].assertionResults {
+            XCTAssertTrue(a.passed, "Assertion '\(a.title)' failed: \(a.message ?? "")")
+        }
+
+        // Verify Replay report accurately reflects skipped count & `.skipped` scenario status
+        let (report, _) = run.summary.toTimeTravelReport(projectPath: "/tmp", projectName: "Test")
+        XCTAssertEqual(report.passedCount, 3)
+        XCTAssertEqual(report.skippedCount, 1)
+        XCTAssertEqual(report.failedCount, 0)
+        XCTAssertEqual(report.scenarios[1].status, .skipped)
+
+        // Verify exact server hit log: `/auth`, `/step1`, `/step3/1`, `/step3/2` — NEITHER `/step2-must-not-hit` NOR `/step4-must-not-hit`!
+        let (hitsData, _) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/hits")!)
+        let hitsObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: hitsData) as? [String: [String]])
+        XCTAssertEqual(hitsObj["hits"], ["/auth", "/step1", "/step3/1", "/step3/2"])
+
+        // Also test `pm.execution.runRequest` by UUID with callback style on single-request execution!
+        let cbReq = APIRequestItem(
+            name: "Callback RunRequest",
+            method: .get,
+            url: "{{baseUrl}}/after-cb",
+            preRequestScript: #"""
+            pm.execution.runRequest('\#(authHelperID.uuidString)', { variables: [{ key: 'role', value: 'viewer' }] }, (err, res) => {
+              pm.test('Callback runRequest by UUID succeeded', () => {
+                pm.expect(err).to.be.null;
+                pm.expect(res.code).to.equal(200);
+                pm.expect(res.json().token).to.equal('subreq-tok-viewer');
+              });
+            });
+            """#
+        )
+        let singleExec = await APIRequestRunner.execute(
+            request: cbReq,
+            effectiveAuth: .none,
+            variables: ["baseUrl": "http://127.0.0.1:\(port)"],
+            collectionVariables: ["baseUrl": "http://127.0.0.1:\(port)"],
+            environmentVariables: [:],
+            collectionName: col.name,
+            currentCollection: col
+        )
+        XCTAssertEqual(singleExec.statusCode, 200)
+        XCTAssertTrue(singleExec.allAssertionsPassed, "Logs: \(singleExec.scriptLogs)")
+        XCTAssertEqual(singleExec.collectionUpdates["subReqToken"], "subreq-tok-viewer")
+    }
 }

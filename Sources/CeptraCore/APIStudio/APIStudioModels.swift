@@ -539,16 +539,28 @@ public struct APIFolder: Identifiable, Codable, Equatable, Hashable, Sendable {
     public func ancestorScriptUnits(forRequestID targetID: UUID) -> (preScripts: [APIScriptUnit], postScripts: [APIScriptUnit])? {
         let pre: [APIScriptUnit] = preRequestScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? []
-            : [APIScriptUnit(sourceLabel: "Folder: \(name) (Pre-request)", code: preRequestScript)]
+            : [APIScriptUnit(sourceLabel: "Folder: \(name) (Pre-request)", code: preRequestScript, scopeName: name)]
         let post: [APIScriptUnit] = postResponseScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? []
-            : [APIScriptUnit(sourceLabel: "Folder: \(name) (Post-response)", code: postResponseScript)]
+            : [APIScriptUnit(sourceLabel: "Folder: \(name) (Post-response)", code: postResponseScript, scopeName: name)]
         if requests.contains(where: { $0.id == targetID }) {
             return (pre, post)
         }
         for sub in folders {
             if let child = sub.ancestorScriptUnits(forRequestID: targetID) {
                 return (pre + child.preScripts, post + child.postScripts)
+            }
+        }
+        return nil
+    }
+
+    public func folderPathComponents(forRequestID targetID: UUID) -> [String]? {
+        if requests.contains(where: { $0.id == targetID }) {
+            return [name]
+        }
+        for sub in folders {
+            if let child = sub.folderPathComponents(forRequestID: targetID) {
+                return [name] + child
             }
         }
         return nil
@@ -945,10 +957,10 @@ public struct APICollection: Identifiable, Codable, Equatable, Hashable, Sendabl
     public func ancestorScriptUnits(forRequestID targetID: UUID) -> (preScripts: [APIScriptUnit], postScripts: [APIScriptUnit]) {
         let colPre: [APIScriptUnit] = preRequestScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? []
-            : [APIScriptUnit(sourceLabel: "Collection: \(name) (Pre-request)", code: preRequestScript)]
+            : [APIScriptUnit(sourceLabel: "Collection: \(name) (Pre-request)", code: preRequestScript, scopeName: name)]
         let colPost: [APIScriptUnit] = postResponseScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? []
-            : [APIScriptUnit(sourceLabel: "Collection: \(name) (Post-response)", code: postResponseScript)]
+            : [APIScriptUnit(sourceLabel: "Collection: \(name) (Post-response)", code: postResponseScript, scopeName: name)]
         if requests.contains(where: { $0.id == targetID }) {
             return (colPre, colPost)
         }
@@ -958,6 +970,18 @@ public struct APICollection: Identifiable, Codable, Equatable, Hashable, Sendabl
             }
         }
         return (colPre, colPost)
+    }
+
+    public func folderPath(forRequestID targetID: UUID) -> String {
+        if requests.contains(where: { $0.id == targetID }) {
+            return ""
+        }
+        for folder in folders {
+            if let comps = folder.folderPathComponents(forRequestID: targetID) {
+                return comps.joined(separator: " / ")
+            }
+        }
+        return ""
     }
 
     public func ancestorPath(forFolderID targetID: UUID) -> [String] {
@@ -1304,6 +1328,9 @@ public struct APIExecutionResult: Identifiable, Codable, Equatable, Hashable, Se
     public let collectionUpdates: [String: String]
     public let collectionUnsets: [String]
     public let scriptLogs: [APIScriptLogEntry]
+    public let isSkipped: Bool
+    public let hasNextRequestOverride: Bool
+    public let nextRequestOverride: String?
     public let errorMessage: String?
     public let startedAt: Date
     public let finishedAt: Date
@@ -1334,6 +1361,9 @@ public struct APIExecutionResult: Identifiable, Codable, Equatable, Hashable, Se
         collectionUpdates: [String: String] = [:],
         collectionUnsets: [String] = [],
         scriptLogs: [APIScriptLogEntry] = [],
+        isSkipped: Bool = false,
+        hasNextRequestOverride: Bool = false,
+        nextRequestOverride: String? = nil,
         errorMessage: String? = nil,
         startedAt: Date = Date(),
         finishedAt: Date = Date()
@@ -1363,6 +1393,9 @@ public struct APIExecutionResult: Identifiable, Codable, Equatable, Hashable, Se
         self.collectionUpdates = collectionUpdates
         self.collectionUnsets = collectionUnsets
         self.scriptLogs = scriptLogs
+        self.isSkipped = isSkipped
+        self.hasNextRequestOverride = hasNextRequestOverride
+        self.nextRequestOverride = nextRequestOverride
         self.errorMessage = errorMessage
         self.startedAt = startedAt
         self.finishedAt = finishedAt
@@ -1373,7 +1406,8 @@ public struct APIExecutionResult: Identifiable, Codable, Equatable, Hashable, Se
         case statusCode, statusText, responseHeaders, cookies, responseBody, prettyResponseBody
         case responseBodyByteCount, isBinaryResponse, durationMs, timings, assertionResults
         case extractedVariables, environmentUpdates, environmentUnsets, collectionUpdates
-        case collectionUnsets, scriptLogs, errorMessage, startedAt, finishedAt
+        case collectionUnsets, scriptLogs, isSkipped, hasNextRequestOverride, nextRequestOverride
+        case errorMessage, startedAt, finishedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -1403,6 +1437,9 @@ public struct APIExecutionResult: Identifiable, Codable, Equatable, Hashable, Se
         collectionUpdates = try c.decodeIfPresent([String: String].self, forKey: .collectionUpdates) ?? [:]
         collectionUnsets = try c.decodeIfPresent([String].self, forKey: .collectionUnsets) ?? []
         scriptLogs = try c.decodeIfPresent([APIScriptLogEntry].self, forKey: .scriptLogs) ?? []
+        isSkipped = try c.decodeIfPresent(Bool.self, forKey: .isSkipped) ?? false
+        hasNextRequestOverride = try c.decodeIfPresent(Bool.self, forKey: .hasNextRequestOverride) ?? false
+        nextRequestOverride = try c.decodeIfPresent(String.self, forKey: .nextRequestOverride)
         errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
         startedAt = try c.decodeIfPresent(Date.self, forKey: .startedAt) ?? Date()
         finishedAt = try c.decodeIfPresent(Date.self, forKey: .finishedAt) ?? Date()
@@ -1413,12 +1450,49 @@ public struct APIExecutionResult: Identifiable, Codable, Equatable, Hashable, Se
     }
 
     public var isSuccess: Bool {
+        guard !isSkipped else { return false }
         guard errorMessage == nil else { return false }
         if !assertionResults.isEmpty {
             return allAssertionsPassed
         }
         guard let statusCode else { return false }
         return (200..<400).contains(statusCode)
+    }
+
+    public func appendingLog(_ entry: APIScriptLogEntry) -> APIExecutionResult {
+        APIExecutionResult(
+            id: id,
+            requestID: requestID,
+            requestName: requestName,
+            folderPath: folderPath,
+            method: method,
+            resolvedURL: resolvedURL,
+            requestHeaders: requestHeaders,
+            requestBody: requestBody,
+            statusCode: statusCode,
+            statusText: statusText,
+            responseHeaders: responseHeaders,
+            cookies: cookies,
+            responseBody: responseBody,
+            prettyResponseBody: prettyResponseBody,
+            responseBodyByteCount: responseBodyByteCount,
+            isBinaryResponse: isBinaryResponse,
+            durationMs: durationMs,
+            timings: timings,
+            assertionResults: assertionResults,
+            extractedVariables: extractedVariables,
+            environmentUpdates: environmentUpdates,
+            environmentUnsets: environmentUnsets,
+            collectionUpdates: collectionUpdates,
+            collectionUnsets: collectionUnsets,
+            scriptLogs: scriptLogs + [entry],
+            isSkipped: isSkipped,
+            hasNextRequestOverride: hasNextRequestOverride,
+            nextRequestOverride: nextRequestOverride,
+            errorMessage: errorMessage,
+            startedAt: startedAt,
+            finishedAt: finishedAt
+        )
     }
 }
 
@@ -1449,8 +1523,9 @@ public struct APICollectionRunSummary: Identifiable, Codable, Equatable, Sendabl
         self.results = results
     }
 
-    public var passedCount: Int { results.filter(\.isSuccess).count }
-    public var failedCount: Int { results.filter { !$0.isSuccess }.count }
+    public var passedCount: Int { results.filter { !$0.isSkipped && $0.isSuccess }.count }
+    public var skippedCount: Int { results.filter(\.isSkipped).count }
+    public var failedCount: Int { results.filter { !$0.isSkipped && !$0.isSuccess }.count }
     public var totalDurationMs: Int { results.reduce(0) { $0 + $1.durationMs } }
     public var totalAssertionsPassed: Int { results.flatMap(\.assertionResults).filter(\.passed).count }
     public var totalAssertionsFailed: Int { results.flatMap(\.assertionResults).filter { !$0.passed }.count }
@@ -1505,14 +1580,14 @@ public struct APICollectionRunSummary: Identifiable, Codable, Equatable, Sendabl
 
             var steps: [ExecutedStepRecord] = [
                 ExecutedStepRecord(
-                    text: "\(res.method.rawValue) \(res.resolvedURL)",
+                    text: res.isSkipped ? "Skipped: \(res.method.rawValue) \(res.resolvedURL)" : "\(res.method.rawValue) \(res.resolvedURL)",
                     depth: 0,
-                    status: (res.errorMessage == nil && (res.statusCode ?? 500) < 500) ? .passed : .failed,
+                    status: res.isSkipped ? .skipped : ((res.errorMessage == nil && (res.statusCode ?? 500) < 500) ? .passed : .failed),
                     durationMs: res.durationMs,
                     startedAt: res.startedAt,
                     finishedAt: res.finishedAt,
                     errorMessage: res.errorMessage,
-                    diagnostics: TimeTravelStepDiagnostics(networkRequests: [netEntry])
+                    diagnostics: res.isSkipped ? nil : TimeTravelStepDiagnostics(networkRequests: [netEntry])
                 )
             ]
 
@@ -1543,7 +1618,7 @@ public struct APICollectionRunSummary: Identifiable, Codable, Equatable, Sendabl
             return ExecutedScenarioRecord(
                 featureTitle: feature,
                 scenarioTitle: res.requestName,
-                status: res.isSuccess ? .passed : .failed,
+                status: res.isSkipped ? .skipped : (res.isSuccess ? .passed : .failed),
                 durationMs: res.durationMs,
                 startedAt: res.startedAt,
                 finishedAt: res.finishedAt,
@@ -1553,7 +1628,8 @@ public struct APICollectionRunSummary: Identifiable, Codable, Equatable, Sendabl
             )
         }
 
-        let summaryLine = "\(collectionName): \(passedCount) passed, \(failedCount) failed in \(totalDurationMs)ms"
+        let skippedSuffix = skippedCount > 0 ? ", \(skippedCount) skipped" : ""
+        let summaryLine = "\(collectionName): \(passedCount) passed, \(failedCount) failed\(skippedSuffix) in \(totalDurationMs)ms"
         let report = TestRunReport(
             projectPath: projectPath,
             projectName: projectName,
@@ -1564,7 +1640,7 @@ public struct APICollectionRunSummary: Identifiable, Codable, Equatable, Sendabl
             exitCode: failedCount == 0 ? 0 : 1,
             passedCount: passedCount,
             failedCount: failedCount,
-            skippedCount: 0,
+            skippedCount: skippedCount,
             durationMs: totalDurationMs,
             scenarios: scenarios,
             rawOutput: summaryLine

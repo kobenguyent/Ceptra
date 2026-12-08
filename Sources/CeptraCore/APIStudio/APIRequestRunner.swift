@@ -24,6 +24,24 @@ public struct APIRunOptions: Equatable, Sendable {
 /// and variable chaining between requests.
 public enum APIRequestRunner {
     private static let maxBodyDisplayBytes = 2 * 1024 * 1024
+    private static let maxSubRequestDepth = 3
+
+    private final class SubRequestResultBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: APIExecutionResult?
+
+        func store(_ result: APIExecutionResult) {
+            lock.lock()
+            value = result
+            lock.unlock()
+        }
+
+        func load() -> APIExecutionResult? {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+    }
 
     public static func execute(
         request: APIRequestItem,
@@ -31,10 +49,14 @@ public enum APIRequestRunner {
         variables: [String: String],
         collectionVariables: [String: String]? = nil,
         environmentVariables: [String: String]? = nil,
+        collectionName: String? = nil,
         folderPath: String = "",
         inheritedHeaders: [APIKeyValueItem] = [],
         inheritedPreRequestScripts: [APIScriptUnit] = [],
         inheritedPostResponseScripts: [APIScriptUnit] = [],
+        currentCollection: APICollection? = nil,
+        availableCollections: [APICollection] = [],
+        subRequestDepth: Int = 0,
         options: APIRunOptions = APIRunOptions()
     ) async -> APIExecutionResult {
         let startedAt = Date()
@@ -56,6 +78,38 @@ public enum APIRequestRunner {
             return merged
         }
 
+        var locationPath: [String] = []
+        if let colName = collectionName ?? currentCollection?.name, !colName.isEmpty {
+            locationPath.append(colName)
+        }
+        if !folderPath.isEmpty {
+            for segment in folderPath.components(separatedBy: " / ") where !segment.isEmpty {
+                locationPath.append(segment)
+            }
+        }
+        locationPath.append(request.name)
+
+        let searchCollections: [APICollection] = {
+            var list: [APICollection] = []
+            var seen: Set<UUID> = []
+            if let currentCollection, seen.insert(currentCollection.id).inserted {
+                list.append(currentCollection)
+            }
+            for col in availableCollections where seen.insert(col.id).inserted {
+                list.append(col)
+            }
+            return list
+        }()
+
+        let runRequestHandler: (@Sendable (APIScriptSubRequestSpec) -> APIScriptSubRequestResult)? = searchCollections.isEmpty
+            ? nil
+            : makeSubRequestHandler(
+                currentCollectionID: currentCollection?.id,
+                searchCollections: searchCollections,
+                subRequestDepth: subRequestDepth,
+                options: options
+            )
+
         var activeVars = currentMergedVariables()
         var preScriptLogs: [APIScriptLogEntry] = []
         var preScriptAssertions: [APIAssertionResult] = []
@@ -63,6 +117,8 @@ public enum APIRequestRunner {
         var accumulatedEnvUnsets: Set<String> = []
         var accumulatedColUpdates: [String: String] = [:]
         var accumulatedColUnsets: Set<String> = []
+        var hasNextRequestOverride = false
+        var nextRequestOverride: String? = nil
 
         // Build merged headers (Root Collection → Folder → Subfolder → Request, case-insensitive override)
         let mergedHeaderItems = APICollection.mergeHeaderLayers([inheritedHeaders, request.headers])
@@ -88,7 +144,7 @@ public enum APIRequestRunner {
 
         var preScripts = inheritedPreRequestScripts
         if !request.preRequestScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            preScripts.append(APIScriptUnit(sourceLabel: "Request: \(request.name) (Pre-request)", code: request.preRequestScript))
+            preScripts.append(APIScriptUnit(sourceLabel: "Request: \(request.name) (Pre-request)", code: request.preRequestScript, scopeName: request.name))
         }
 
         var workingURLTemplate = request.url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -108,6 +164,7 @@ public enum APIRequestRunner {
                 phase: .preRequest,
                 requestID: request.id,
                 requestName: request.name,
+                locationPath: locationPath,
                 method: request.method.rawValue,
                 url: APIVariableResolver.resolve(workingURLTemplate, variables: activeVars),
                 headers: initialHeaders,
@@ -118,7 +175,11 @@ public enum APIRequestRunner {
                 collectionVariables: colVars,
                 localVariables: localVars
             )
-            let preOutcome = await APIScriptRuntime.run(scripts: preScripts, context: preCtx)
+            let preOutcome = await APIScriptRuntime.run(
+                scripts: preScripts,
+                context: preCtx,
+                runRequestHandler: runRequestHandler
+            )
             envVars = preOutcome.environmentVariables
             colVars = preOutcome.collectionVariables
             localVars = preOutcome.localVariables
@@ -141,6 +202,10 @@ public enum APIRequestRunner {
                 accumulatedColUpdates.removeValue(forKey: k)
                 accumulatedColUnsets.insert(k)
             }
+            if preOutcome.hasNextRequestOverride {
+                hasNextRequestOverride = true
+                nextRequestOverride = preOutcome.nextRequestOverride
+            }
             if let updatedURL = preOutcome.mutatedURL, !updatedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let trimmed = updatedURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 if preOutcome.didReplaceURLBase {
@@ -151,6 +216,31 @@ public enum APIRequestRunner {
             }
             scriptHeaderUpserts = preOutcome.headerUpserts
             scriptHeaderRemovals = Set(preOutcome.headerRemovals.map { $0.lowercased() })
+
+            // Honor `pm.execution.skipRequest()`: abort HTTP send and skip post-response scripts
+            if preOutcome.requestSkipped {
+                let skippedURL = APIVariableResolver.resolve(workingURLTemplate, variables: activeVars)
+                return APIExecutionResult(
+                    requestID: request.id,
+                    requestName: request.name,
+                    folderPath: folderPath,
+                    method: request.method,
+                    resolvedURL: skippedURL,
+                    assertionResults: preScriptAssertions,
+                    extractedVariables: accumulatedEnvUpdates.merging(accumulatedColUpdates) { envVal, _ in envVal },
+                    environmentUpdates: accumulatedEnvUpdates,
+                    environmentUnsets: Array(accumulatedEnvUnsets),
+                    collectionUpdates: accumulatedColUpdates,
+                    collectionUnsets: Array(accumulatedColUnsets),
+                    scriptLogs: preScriptLogs,
+                    isSkipped: true,
+                    hasNextRequestOverride: hasNextRequestOverride,
+                    nextRequestOverride: nextRequestOverride,
+                    errorMessage: nil,
+                    startedAt: startedAt,
+                    finishedAt: Date()
+                )
+            }
         }
 
         // 1. Resolve URL & enabled query params using post-pre-request variables
@@ -191,6 +281,8 @@ public enum APIRequestRunner {
                 collectionUpdates: accumulatedColUpdates,
                 collectionUnsets: Array(accumulatedColUnsets),
                 scriptLogs: preScriptLogs,
+                hasNextRequestOverride: hasNextRequestOverride,
+                nextRequestOverride: nextRequestOverride,
                 errorMessage: "Invalid HTTP/HTTPS URL: \"\(resolvedURLString)\". Check your URL or active environment variables.",
                 startedAt: startedAt,
                 finishedAt: Date()
@@ -361,6 +453,8 @@ public enum APIRequestRunner {
                     collectionUpdates: accumulatedColUpdates,
                     collectionUnsets: Array(accumulatedColUnsets),
                     scriptLogs: preScriptLogs,
+                    hasNextRequestOverride: hasNextRequestOverride,
+                    nextRequestOverride: nextRequestOverride,
                     errorMessage: "Received non-HTTP response.",
                     startedAt: startedAt,
                     finishedAt: finishedAt
@@ -395,7 +489,7 @@ public enum APIRequestRunner {
             // 5. Run Post-response / Test Scripts (Collection -> Folder -> Subfolder -> Request) via JavaScriptCore
             var postScripts = inheritedPostResponseScripts
             if !request.postResponseScript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                postScripts.append(APIScriptUnit(sourceLabel: "Request: \(request.name) (Post-response)", code: request.postResponseScript))
+                postScripts.append(APIScriptUnit(sourceLabel: "Request: \(request.name) (Post-response)", code: request.postResponseScript, scopeName: request.name))
             }
 
             var scriptAssertions = preScriptAssertions
@@ -415,6 +509,7 @@ public enum APIRequestRunner {
                     phase: .postResponse,
                     requestID: request.id,
                     requestName: request.name,
+                    locationPath: locationPath,
                     method: request.method.rawValue,
                     url: http.url?.absoluteString ?? resolvedURLString,
                     headers: headers,
@@ -426,7 +521,11 @@ public enum APIRequestRunner {
                     localVariables: localVars,
                     response: responseSnapshot
                 )
-                let postOutcome = await APIScriptRuntime.run(scripts: postScripts, context: postCtx)
+                let postOutcome = await APIScriptRuntime.run(
+                    scripts: postScripts,
+                    context: postCtx,
+                    runRequestHandler: runRequestHandler
+                )
                 envVars = postOutcome.environmentVariables
                 colVars = postOutcome.collectionVariables
                 localVars = postOutcome.localVariables
@@ -448,6 +547,10 @@ public enum APIRequestRunner {
                 for k in postOutcome.collectionUnsets {
                     accumulatedColUpdates.removeValue(forKey: k)
                     accumulatedColUnsets.insert(k)
+                }
+                if postOutcome.hasNextRequestOverride {
+                    hasNextRequestOverride = true
+                    nextRequestOverride = postOutcome.nextRequestOverride
                 }
             }
 
@@ -516,6 +619,8 @@ public enum APIRequestRunner {
                 collectionUpdates: accumulatedColUpdates,
                 collectionUnsets: Array(accumulatedColUnsets),
                 scriptLogs: allScriptLogs,
+                hasNextRequestOverride: hasNextRequestOverride,
+                nextRequestOverride: nextRequestOverride,
                 startedAt: startedAt,
                 finishedAt: finishedAt
             )
@@ -538,6 +643,8 @@ public enum APIRequestRunner {
                 collectionUpdates: accumulatedColUpdates,
                 collectionUnsets: Array(accumulatedColUnsets),
                 scriptLogs: preScriptLogs,
+                hasNextRequestOverride: hasNextRequestOverride,
+                nextRequestOverride: nextRequestOverride,
                 errorMessage: error.localizedDescription,
                 startedAt: startedAt,
                 finishedAt: finishedAt
@@ -545,12 +652,14 @@ public enum APIRequestRunner {
         }
     }
 
-    /// Runs every request in a collection (or a specific folder) sequentially, propagating extracted
-    /// and scripted (`pm.environment.set` / `pm.collectionVariables.set`) variables into subsequent requests.
+    /// Runs every request in a collection (or a specific folder), propagating extracted and scripted
+    /// (`pm.environment.set` / `pm.collectionVariables.set`) variables and honoring `pm.execution.*`
+    /// workflow controls (`setNextRequest`, `skipRequest`, `runRequest`, and `location`).
     public static func runCollection(
         _ collection: APICollection,
         folderID: UUID? = nil,
         environment: APIEnvironment?,
+        availableCollections: [APICollection] = [],
         options: APIRunOptions = APIRunOptions(),
         onProgress: (@Sendable (Int, Int, APIExecutionResult) -> Void)? = nil
     ) async -> (summary: APICollectionRunSummary, environmentUpdates: [String: String], collectionUpdates: [String: String]) {
@@ -582,25 +691,33 @@ public enum APIRequestRunner {
         var colUpdates: [String: String] = [:]
         var results: [APIExecutionResult] = []
         let total = entries.count
+        let maxSteps = max(entries.count * 20, 200)
+        var stepCount = 0
+        var currentIndex: Int? = entries.isEmpty ? nil : 0
 
-        for (idx, entry) in entries.enumerated() {
+        while let idx = currentIndex {
             if Task.isCancelled { break }
+            let entry = entries[idx]
+            stepCount += 1
+
             let mergedNow = colVars.merging(envVars) { _, envVal in envVal }
             let ancestorScripts = collection.ancestorScriptUnits(forRequestID: entry.request.id)
             let ancestorHeaders = collection.inheritedEffectiveHeaders(forRequestID: entry.request.id)
-            let result = await execute(
+            var result = await execute(
                 request: entry.request,
                 effectiveAuth: entry.effectiveAuth,
                 variables: mergedNow,
                 collectionVariables: colVars,
                 environmentVariables: envVars,
+                collectionName: collection.name,
                 folderPath: entry.folderPath,
                 inheritedHeaders: ancestorHeaders,
                 inheritedPreRequestScripts: ancestorScripts.preScripts,
                 inheritedPostResponseScripts: ancestorScripts.postScripts,
+                currentCollection: collection,
+                availableCollections: availableCollections,
                 options: options
             )
-            results.append(result)
 
             // Propagate variable updates & unsets from both scripts (`pm.*`) and declarative extractors
             for (k, v) in result.environmentUpdates {
@@ -620,12 +737,49 @@ public enum APIRequestRunner {
                 colUpdates.removeValue(forKey: k)
             }
 
-            onProgress?(idx + 1, total, result)
+            // Compute next workflow step (honoring `pm.execution.setNextRequest` / `postman.setNextRequest`)
+            var nextIndex: Int?
+            if result.hasNextRequestOverride {
+                if let target = result.nextRequestOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
+                    if let matchedIdx = findEntryIndex(target: target, in: entries) {
+                        nextIndex = matchedIdx
+                    } else {
+                        result = result.appendingLog(
+                            APIScriptLogEntry(
+                                level: .warn,
+                                source: "Execution",
+                                message: "pm.execution.setNextRequest(\"\(target)\") did not match any request in this run; stopping collection run."
+                            )
+                        )
+                        nextIndex = nil
+                    }
+                } else {
+                    nextIndex = nil
+                }
+            } else {
+                nextIndex = (idx + 1 < entries.count) ? (idx + 1) : nil
+            }
 
-            if options.stopOnError && !result.isSuccess {
+            if nextIndex != nil && stepCount >= maxSteps {
+                result = result.appendingLog(
+                    APIScriptLogEntry(
+                        level: .warn,
+                        source: "Execution",
+                        message: "Stopped collection run after \(maxSteps) steps to guard against an infinite pm.execution.setNextRequest() loop."
+                    )
+                )
+                nextIndex = nil
+            }
+
+            results.append(result)
+            onProgress?(stepCount, max(total, stepCount), result)
+
+            if options.stopOnError && !result.isSkipped && !result.isSuccess {
                 break
             }
-            if options.delayBetweenRequestsMs > 0 && idx + 1 < total {
+
+            currentIndex = nextIndex
+            if options.delayBetweenRequestsMs > 0 && currentIndex != nil {
                 try? await Task.sleep(nanoseconds: UInt64(options.delayBetweenRequestsMs) * 1_000_000)
             }
         }
@@ -639,6 +793,173 @@ public enum APIRequestRunner {
             results: results
         )
         return (summary, envUpdates, colUpdates)
+    }
+
+    private static func findEntryIndex(
+        target: String,
+        in entries: [(request: APIRequestItem, effectiveAuth: APIAuthConfig, folderPath: String)]
+    ) -> Int? {
+        let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+
+        // 1. Exact UUID match or Postman `<ownerId>-<uuid>` suffix match
+        if let idx = entries.firstIndex(where: { entry in
+            let idLower = entry.request.id.uuidString.lowercased()
+            return idLower == lower || lower.hasSuffix("-\(idLower)") || lower.hasSuffix("/\(idLower)")
+        }) {
+            return idx
+        }
+        // 2. Exact name match
+        if let idx = entries.firstIndex(where: { $0.request.name == trimmed }) {
+            return idx
+        }
+        // 3. Case-insensitive trimmed name match
+        if let idx = entries.firstIndex(where: { $0.request.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lower }) {
+            return idx
+        }
+        // 4. Full `Folder / Request` or `Folder/Request` path match
+        if let idx = entries.firstIndex(where: { entry in
+            guard !entry.folderPath.isEmpty else { return false }
+            let spaced = "\(entry.folderPath) / \(entry.request.name)".lowercased()
+            let compact = "\(entry.folderPath.replacingOccurrences(of: " / ", with: "/"))/\(entry.request.name)".lowercased()
+            return spaced == lower || compact == lower
+        }) {
+            return idx
+        }
+        return nil
+    }
+
+    private static func makeSubRequestHandler(
+        currentCollectionID: UUID?,
+        searchCollections: [APICollection],
+        subRequestDepth: Int,
+        options: APIRunOptions
+    ) -> @Sendable (APIScriptSubRequestSpec) -> APIScriptSubRequestResult {
+        return { spec in
+            guard subRequestDepth < maxSubRequestDepth else {
+                return APIScriptSubRequestResult(
+                    errorMessage: "pm.execution.runRequest() max recursion depth (\(maxSubRequestDepth)) exceeded."
+                )
+            }
+            guard let matched = findRequestEntry(target: spec.target, in: searchCollections) else {
+                return APIScriptSubRequestResult(
+                    errorMessage: "pm.execution.runRequest(): request \"\(spec.target)\" not found in collection or workspace."
+                )
+            }
+            var builtColVars: [String: String] = [:]
+            for item in matched.collection.variables where item.isEnabled {
+                let k = item.key.trimmingCharacters(in: .whitespaces)
+                guard !k.isEmpty else { continue }
+                builtColVars[k] = item.value
+            }
+            if matched.collection.id == currentCollectionID {
+                for (k, v) in spec.currentCollectionVariables {
+                    builtColVars[k] = v
+                }
+            }
+            let subColVars = builtColVars
+            let subEnvVars = spec.currentEnvironmentVariables
+            var builtMerged = subColVars
+            for (k, v) in subEnvVars { builtMerged[k] = v }
+            for (k, v) in spec.variableOverrides { builtMerged[k] = v }
+            let subMerged = builtMerged
+
+            let subAncestorScripts = matched.collection.ancestorScriptUnits(forRequestID: matched.entry.request.id)
+            let subAncestorHeaders = matched.collection.inheritedEffectiveHeaders(forRequestID: matched.entry.request.id)
+            let matchedCollection = matched.collection
+            let matchedEntry = matched.entry
+
+            let semaphore = DispatchSemaphore(value: 0)
+            let box = SubRequestResultBox()
+            Task {
+                let res = await APIRequestRunner.execute(
+                    request: matchedEntry.request,
+                    effectiveAuth: matchedEntry.effectiveAuth,
+                    variables: subMerged,
+                    collectionVariables: subColVars,
+                    environmentVariables: subEnvVars,
+                    collectionName: matchedCollection.name,
+                    folderPath: matchedEntry.folderPath,
+                    inheritedHeaders: subAncestorHeaders,
+                    inheritedPreRequestScripts: subAncestorScripts.preScripts,
+                    inheritedPostResponseScripts: subAncestorScripts.postScripts,
+                    currentCollection: matchedCollection,
+                    availableCollections: searchCollections,
+                    subRequestDepth: subRequestDepth + 1,
+                    options: options
+                )
+                box.store(res)
+                semaphore.signal()
+            }
+            let waitSeconds = max(options.timeoutSeconds + 5, 20)
+            if semaphore.wait(timeout: .now() + waitSeconds) == .timedOut {
+                return APIScriptSubRequestResult(errorMessage: "pm.execution.runRequest(\"\(spec.target)\") timed out.")
+            }
+            guard let subExec = box.load() else {
+                return APIScriptSubRequestResult(errorMessage: "pm.execution.runRequest(\"\(spec.target)\") returned no result.")
+            }
+            if subExec.isSkipped {
+                return APIScriptSubRequestResult(
+                    errorMessage: "Sub-request \"\(matchedEntry.request.name)\" was skipped via pm.execution.skipRequest().",
+                    environmentUpdates: subExec.environmentUpdates,
+                    environmentUnsets: subExec.environmentUnsets,
+                    collectionUpdates: subExec.collectionUpdates,
+                    collectionUnsets: subExec.collectionUnsets,
+                    logs: subExec.scriptLogs
+                )
+            }
+            if let err = subExec.errorMessage {
+                return APIScriptSubRequestResult(
+                    errorMessage: err,
+                    environmentUpdates: subExec.environmentUpdates,
+                    environmentUnsets: subExec.environmentUnsets,
+                    collectionUpdates: subExec.collectionUpdates,
+                    collectionUnsets: subExec.collectionUnsets,
+                    logs: subExec.scriptLogs
+                )
+            }
+            guard let code = subExec.statusCode else {
+                return APIScriptSubRequestResult(
+                    errorMessage: "Sub-request \"\(matchedEntry.request.name)\" did not receive an HTTP response.",
+                    environmentUpdates: subExec.environmentUpdates,
+                    environmentUnsets: subExec.environmentUnsets,
+                    collectionUpdates: subExec.collectionUpdates,
+                    collectionUnsets: subExec.collectionUnsets,
+                    logs: subExec.scriptLogs
+                )
+            }
+            let snap = APIScriptResponseSnapshot(
+                statusCode: code,
+                statusText: subExec.statusText ?? HTTPURLResponse.localizedString(forStatusCode: code).capitalized,
+                headers: subExec.responseHeaders,
+                cookies: subExec.cookies,
+                body: subExec.responseBody,
+                responseTimeMs: subExec.durationMs,
+                responseSizeBytes: subExec.responseBodyByteCount
+            )
+            return APIScriptSubRequestResult(
+                response: snap,
+                environmentUpdates: subExec.environmentUpdates,
+                environmentUnsets: subExec.environmentUnsets,
+                collectionUpdates: subExec.collectionUpdates,
+                collectionUnsets: subExec.collectionUnsets,
+                logs: subExec.scriptLogs
+            )
+        }
+    }
+
+    private static func findRequestEntry(
+        target: String,
+        in collections: [APICollection]
+    ) -> (collection: APICollection, entry: (request: APIRequestItem, effectiveAuth: APIAuthConfig, folderPath: String))? {
+        for col in collections {
+            let entries = col.flattenedRequests()
+            if let idx = findEntryIndex(target: target, in: entries) {
+                return (col, entries[idx])
+            }
+        }
+        return nil
     }
 
     // MARK: - Assertions & Extractors

@@ -2053,7 +2053,14 @@ struct APIStudioView: View {
     @ViewBuilder
     private func statusMetricsBadges(_ res: APIExecutionResult) -> some View {
         HStack(spacing: 8) {
-            if let code = res.statusCode {
+            if res.isSkipped {
+                Text("SKIPPED")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(CeptraTheme.warning)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(CeptraTheme.warning.opacity(0.14), in: Capsule())
+            } else if let code = res.statusCode {
                 let color: Color = code < 300 ? CeptraTheme.success : (code < 400 ? CeptraTheme.cyan : (code < 500 ? CeptraTheme.warning : CeptraTheme.failure))
                 Text("\(code) \(res.statusText ?? "")")
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
@@ -2203,7 +2210,11 @@ struct APIStudioView: View {
                                         .lineLimit(1)
                                         .truncationMode(.middle)
                                     Spacer()
-                                    if let code = item.statusCode {
+                                    if item.isSkipped {
+                                        Text("SKIP")
+                                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(CeptraTheme.warning)
+                                    } else if let code = item.statusCode {
                                         Text("\(code)")
                                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                             .foregroundStyle(code < 400 ? CeptraTheme.success : CeptraTheme.failure)
@@ -2228,7 +2239,19 @@ struct APIStudioView: View {
                 switch activeResponseTab {
                 case .body:
                     VStack(spacing: 0) {
-                        if let err = res.errorMessage {
+                        if res.isSkipped {
+                            HStack(spacing: 8) {
+                                Image(systemName: "forward.end.circle.fill")
+                                    .foregroundStyle(CeptraTheme.warning)
+                                Text("Request skipped via pm.execution.skipRequest() in Pre-request script. Check Console for script logs.")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(CeptraTheme.textSecondary)
+                                Spacer()
+                            }
+                            .padding(12)
+                            .background(CeptraTheme.warning.opacity(0.1))
+                            Spacer()
+                        } else if let err = res.errorMessage {
                             HStack(spacing: 8) {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundStyle(CeptraTheme.failure)
@@ -2562,6 +2585,11 @@ struct APIStudioView: View {
                     Text("\(summary.passedCount) passed")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(CeptraTheme.success)
+                    if summary.skippedCount > 0 {
+                        Text("\(summary.skippedCount) skipped")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(CeptraTheme.warning)
+                    }
                     if summary.failedCount > 0 {
                         Text("\(summary.failedCount) failed")
                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -2597,11 +2625,11 @@ struct APIStudioView: View {
                             Button {
                                 appState.apiLastResult = item
                                 showCollectionRunnerPane = false
-                                activeResponseTab = item.assertionResults.isEmpty ? .body : .assertions
+                                activeResponseTab = item.isSkipped ? .console : (item.assertionResults.isEmpty ? .body : .assertions)
                             } label: {
                                 HStack(spacing: 8) {
-                                    Image(systemName: item.isSuccess ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                        .foregroundStyle(item.isSuccess ? CeptraTheme.success : CeptraTheme.failure)
+                                    Image(systemName: item.isSkipped ? "forward.end.circle.fill" : (item.isSuccess ? "checkmark.circle.fill" : "xmark.circle.fill"))
+                                        .foregroundStyle(item.isSkipped ? CeptraTheme.warning : (item.isSuccess ? CeptraTheme.success : CeptraTheme.failure))
                                     Text(item.method.rawValue)
                                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                                         .foregroundStyle(methodColor(item.method))
@@ -2621,7 +2649,11 @@ struct APIStudioView: View {
                                             .font(.system(size: 10.5, design: .monospaced))
                                             .foregroundStyle(item.allAssertionsPassed ? CeptraTheme.success : CeptraTheme.failure)
                                     }
-                                    if let code = item.statusCode {
+                                    if item.isSkipped {
+                                        Text("SKIP")
+                                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(CeptraTheme.warning)
+                                    } else if let code = item.statusCode {
                                         Text("\(code)")
                                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                             .foregroundStyle(code < 400 ? CeptraTheme.success : CeptraTheme.failure)

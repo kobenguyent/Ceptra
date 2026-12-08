@@ -5,10 +5,60 @@ import JavaScriptCore
 public struct APIScriptUnit: Equatable, Hashable, Sendable {
     public let sourceLabel: String
     public let code: String
+    /// Logical container or request name exposed as `pm.execution.location.current` while this script runs.
+    public let scopeName: String?
 
-    public init(sourceLabel: String, code: String) {
+    public init(sourceLabel: String, code: String, scopeName: String? = nil) {
         self.sourceLabel = sourceLabel
         self.code = code
+        self.scopeName = scopeName
+    }
+}
+
+public struct APIScriptSubRequestSpec: Sendable {
+    public let target: String
+    public let variableOverrides: [String: String]
+    public let currentEnvironmentVariables: [String: String]
+    public let currentCollectionVariables: [String: String]
+
+    public init(
+        target: String,
+        variableOverrides: [String: String] = [:],
+        currentEnvironmentVariables: [String: String] = [:],
+        currentCollectionVariables: [String: String] = [:]
+    ) {
+        self.target = target
+        self.variableOverrides = variableOverrides
+        self.currentEnvironmentVariables = currentEnvironmentVariables
+        self.currentCollectionVariables = currentCollectionVariables
+    }
+}
+
+public struct APIScriptSubRequestResult: Sendable {
+    public let response: APIScriptResponseSnapshot?
+    public let errorMessage: String?
+    public let environmentUpdates: [String: String]
+    public let environmentUnsets: [String]
+    public let collectionUpdates: [String: String]
+    public let collectionUnsets: [String]
+    public let logs: [APIScriptLogEntry]
+
+    public init(
+        response: APIScriptResponseSnapshot? = nil,
+        errorMessage: String? = nil,
+        environmentUpdates: [String: String] = [:],
+        environmentUnsets: [String] = [],
+        collectionUpdates: [String: String] = [:],
+        collectionUnsets: [String] = [],
+        logs: [APIScriptLogEntry] = []
+    ) {
+        self.response = response
+        self.errorMessage = errorMessage
+        self.environmentUpdates = environmentUpdates
+        self.environmentUnsets = environmentUnsets
+        self.collectionUpdates = collectionUpdates
+        self.collectionUnsets = collectionUnsets
+        self.logs = logs
     }
 }
 
@@ -49,6 +99,8 @@ public struct APIScriptExecutionContext: Sendable {
     public let phase: Phase
     public let requestID: UUID
     public let requestName: String
+    /// Full hierarchical path from Collection → Folder(s) → Request exposed via `pm.execution.location`.
+    public let locationPath: [String]
     public let method: String
     public let url: String
     public let headers: [String: String]
@@ -65,6 +117,7 @@ public struct APIScriptExecutionContext: Sendable {
         phase: Phase,
         requestID: UUID,
         requestName: String,
+        locationPath: [String] = [],
         method: String,
         url: String,
         headers: [String: String],
@@ -80,6 +133,7 @@ public struct APIScriptExecutionContext: Sendable {
         self.phase = phase
         self.requestID = requestID
         self.requestName = requestName
+        self.locationPath = locationPath
         self.method = method
         self.url = url
         self.headers = headers
@@ -109,6 +163,7 @@ public struct APIScriptExecutionOutcome: Sendable {
     public let headerRemovals: [String]
     public let assertions: [APIAssertionResult]
     public let logs: [APIScriptLogEntry]
+    public let requestSkipped: Bool
     public let hasNextRequestOverride: Bool
     public let nextRequestOverride: String?
 
@@ -127,6 +182,7 @@ public struct APIScriptExecutionOutcome: Sendable {
         headerRemovals: [String] = [],
         assertions: [APIAssertionResult] = [],
         logs: [APIScriptLogEntry] = [],
+        requestSkipped: Bool = false,
         hasNextRequestOverride: Bool = false,
         nextRequestOverride: String? = nil
     ) {
@@ -144,6 +200,7 @@ public struct APIScriptExecutionOutcome: Sendable {
         self.headerRemovals = headerRemovals
         self.assertions = assertions
         self.logs = logs
+        self.requestSkipped = requestSkipped
         self.hasNextRequestOverride = hasNextRequestOverride
         self.nextRequestOverride = nextRequestOverride
     }
@@ -153,13 +210,15 @@ public struct APIScriptExecutionOutcome: Sendable {
 /// and post-response/test scripts (zero external dependencies).
 public enum APIScriptRuntime {
     private static let maxSendRequestCallsPerRun = 5
+    private static let maxRunRequestCallsPerRun = 10
     private static let sendRequestTimeoutSeconds: TimeInterval = 15
 
     /// Executes an ordered list of scripts (e.g. Collection -> Folder -> Subfolder -> Request)
     /// inside an isolated `JSContext` off the main thread.
     public static func run(
         scripts: [APIScriptUnit],
-        context input: APIScriptExecutionContext
+        context input: APIScriptExecutionContext,
+        runRequestHandler: (@Sendable (APIScriptSubRequestSpec) -> APIScriptSubRequestResult)? = nil
     ) async -> APIScriptExecutionOutcome {
         let nonEmpty = scripts.filter { !$0.code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !nonEmpty.isEmpty else {
@@ -171,14 +230,22 @@ public enum APIScriptRuntime {
             )
         }
 
-        return await Task.detached(priority: .userInitiated) {
-            executeSynchronously(scripts: nonEmpty, input: input)
-        }.value
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let outcome = executeSynchronously(
+                    scripts: nonEmpty,
+                    input: input,
+                    runRequestHandler: runRequestHandler
+                )
+                continuation.resume(returning: outcome)
+            }
+        }
     }
 
     private static func executeSynchronously(
         scripts: [APIScriptUnit],
-        input: APIScriptExecutionContext
+        input: APIScriptExecutionContext,
+        runRequestHandler: (@Sendable (APIScriptSubRequestSpec) -> APIScriptSubRequestResult)? = nil
     ) -> APIScriptExecutionOutcome {
         guard let jsContext = JSContext() else {
             return APIScriptExecutionOutcome(
@@ -194,6 +261,7 @@ public enum APIScriptRuntime {
         var activeSourceLabel = scripts.first?.sourceLabel ?? "Script"
         var lastExceptionMessage: String? = nil
         var sendRequestCount = 0
+        var runRequestCount = 0
 
         var scriptLineOffset: Int32 = 0
         jsContext.exceptionHandler = { _, exception in
@@ -269,6 +337,68 @@ public enum APIScriptRuntime {
         }
         jsContext.setObject(sendRequestFn, forKeyedSubscript: "__ceptraSendRequestSync" as NSString)
 
+        let runRequestFn: @convention(block) (String) -> String = { specJSON in
+            runRequestCount += 1
+            guard runRequestCount <= maxRunRequestCallsPerRun else {
+                return encodeJSON(["error": "pm.execution.runRequest limit (\(maxRunRequestCallsPerRun) calls per script run) exceeded."])
+            }
+            guard let runRequestHandler else {
+                return encodeJSON(["error": "pm.execution.runRequest() requires a collection context to resolve saved requests."])
+            }
+            guard let data = specJSON.data(using: .utf8),
+                  let specObj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let target = (specObj["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !target.isEmpty else {
+                return encodeJSON(["error": "pm.execution.runRequest() requires a request ID or name."])
+            }
+            func toStringDict(_ raw: Any?) -> [String: String] {
+                guard let d = raw as? [String: Any] else { return [:] }
+                var out: [String: String] = [:]
+                for (k, v) in d { out[k] = v as? String ?? String(describing: v) }
+                return out
+            }
+            let spec = APIScriptSubRequestSpec(
+                target: target,
+                variableOverrides: toStringDict(specObj["variables"]),
+                currentEnvironmentVariables: toStringDict(specObj["env"]),
+                currentCollectionVariables: toStringDict(specObj["col"])
+            )
+            let subResult = runRequestHandler(spec)
+            for entry in subResult.logs {
+                collectedLogs.append(
+                    APIScriptLogEntry(
+                        level: entry.level,
+                        source: "runRequest(\(target)) · \(entry.source)",
+                        message: entry.message,
+                        timestamp: entry.timestamp
+                    )
+                )
+            }
+            var out: [String: Any] = [
+                "envUpdates": subResult.environmentUpdates,
+                "envUnsets": subResult.environmentUnsets,
+                "colUpdates": subResult.collectionUpdates,
+                "colUnsets": subResult.collectionUnsets
+            ]
+            if let err = subResult.errorMessage {
+                out["error"] = err
+            } else if let resp = subResult.response {
+                out["response"] = [
+                    "code": resp.statusCode,
+                    "status": resp.statusText,
+                    "headers": resp.headers.map { ["key": $0.key, "value": $0.value] },
+                    "cookies": resp.cookies.map { ["name": $0.name, "value": $0.value, "domain": $0.domain, "path": $0.path] },
+                    "body": resp.body,
+                    "responseTime": resp.responseTimeMs,
+                    "responseSize": resp.responseSizeBytes
+                ] as [String: Any]
+            } else {
+                out["error"] = "Sub-request \"\(target)\" did not produce an HTTP response."
+            }
+            return encodeJSON(out)
+        }
+        jsContext.setObject(runRequestFn, forKeyedSubscript: "__ceptraRunRequestSync" as NSString)
+
         // Inject initial execution snapshot JSON
         let payloadJSON = buildBootstrapPayloadJSON(input)
         jsContext.setObject(payloadJSON, forKeyedSubscript: "__ceptraInitJSON" as NSString)
@@ -290,12 +420,16 @@ public enum APIScriptRuntime {
 
         // Run each script unit in order (Collection -> Parent Folder -> Subfolder -> Request).
         // Wrapped in an async IIFE so both synchronous scripts and modern Postman top-level `await`
-        // (`await pm.sendRequest(...)`, `await pm.vault.get(...)`) work seamlessly; JSC drains
-        // already-resolved microtasks before returning from `evaluateScript`.
+        // (`await pm.sendRequest(...)`, `await pm.execution.runRequest(...)`, `await pm.vault.get(...)`)
+        // work seamlessly; JSC drains already-resolved microtasks before returning from `evaluateScript`.
         scriptLineOffset = 1
         for unit in scripts {
             activeSourceLabel = unit.sourceLabel
             lastExceptionMessage = nil
+            let scopeName = unit.scopeName ?? input.requestName
+            if let setScopeFn = jsContext.objectForKeyedSubscript("__ceptraSetCurrentScope") {
+                _ = setScopeFn.call(withArguments: [scopeName])
+            }
             jsContext.evaluateScript(
                 "(async function() { try {\n\(unit.code)\n} catch (__ceptraErr) { __ceptraReportError(__ceptraErr); } })();",
                 withSourceURL: URL(string: "ceptra://script/\(unit.sourceLabel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "script").js")
@@ -309,6 +443,11 @@ public enum APIScriptRuntime {
                         message: err
                     )
                 )
+            }
+            // If a Collection/Folder pre-request script called `pm.execution.skipRequest()`, do not run downstream pre-request scripts
+            if input.phase == .preRequest,
+               jsContext.evaluateScript("__ceptraIsSkipped()")?.toBool() == true {
+                break
             }
         }
         scriptLineOffset = 0
@@ -420,10 +559,14 @@ public enum APIScriptRuntime {
     // MARK: - Payload Serialization & State Extraction
 
     private static func buildBootstrapPayloadJSON(_ input: APIScriptExecutionContext) -> String {
+        let effectiveLocation = input.locationPath.isEmpty
+            ? (input.requestName.isEmpty ? [] : [input.requestName])
+            : input.locationPath
         var obj: [String: Any] = [
             "phase": input.phase.rawValue,
             "requestID": input.requestID.uuidString,
             "requestName": input.requestName,
+            "locationPath": effectiveLocation,
             "method": input.method,
             "url": input.url,
             "headers": input.headers,
@@ -515,6 +658,7 @@ public enum APIScriptRuntime {
         let mutatedHeaders = stringDict("headers", fallback: input.headers)
         let headerUpserts = stringDict("headerUpserts")
         let headerRemovals = stringArray("headerRemovals")
+        let requestSkipped = (dict["requestSkipped"] as? Bool) ?? false
         let hasNextOverride = (dict["hasNextRequestOverride"] as? Bool) ?? false
         let nextRequest = dict["nextRequestOverride"] as? String
 
@@ -533,6 +677,7 @@ public enum APIScriptRuntime {
             headerRemovals: headerRemovals,
             assertions: assertions,
             logs: logs,
+            requestSkipped: requestSkipped,
             hasNextRequestOverride: hasNextOverride,
             nextRequestOverride: nextRequest
         )
@@ -558,8 +703,24 @@ public enum APIScriptRuntime {
   const colUpdates = {};
   const colUnsets = new Set();
   const testResults = [];
+  let requestSkipped = false;
   let hasNextRequestOverride = false;
   let nextRequestOverride = null;
+  const executionLocationPath = Array.isArray(init.locationPath) && init.locationPath.length > 0
+    ? init.locationPath.map(String)
+    : (init.requestName ? [String(init.requestName)] : []);
+  let currentScopeName = executionLocationPath.length > 0
+    ? executionLocationPath[executionLocationPath.length - 1]
+    : String(init.requestName || '');
+
+  global.__ceptraSetCurrentScope = function(name) {
+    if (name !== undefined && name !== null && String(name).length > 0) {
+      currentScopeName = String(name);
+    }
+  };
+  global.__ceptraIsSkipped = function() {
+    return requestSkipped;
+  };
 
   function hasOwn(obj, key) {
     return Object.prototype.hasOwnProperty.call(obj, key);
@@ -1988,6 +2149,104 @@ public enum APIScriptRuntime {
     }
   };
 
+  function makeExecutionLocation() {
+    const arr = executionLocationPath.slice();
+    Object.defineProperty(arr, 'current', {
+      get: function() { return currentScopeName; },
+      enumerable: false,
+      configurable: true
+    });
+    return arr;
+  }
+
+  function pmRunRequest(requestIdOrName, optionsOrCallback, maybeCallback) {
+    let options = {};
+    let callback = null;
+    if (typeof optionsOrCallback === 'function') {
+      callback = optionsOrCallback;
+    } else {
+      if (optionsOrCallback && typeof optionsOrCallback === 'object') {
+        options = optionsOrCallback;
+      }
+      if (typeof maybeCallback === 'function') {
+        callback = maybeCallback;
+      }
+    }
+
+    const target = (requestIdOrName && typeof requestIdOrName === 'object')
+      ? String(requestIdOrName.id || requestIdOrName.name || '')
+      : String(requestIdOrName || '');
+
+    const varOverrides = {};
+    const rawVars = options.variables;
+    if (Array.isArray(rawVars)) {
+      rawVars.forEach(function(entry) {
+        if (!entry || typeof entry !== 'object') return;
+        const k = entry.key !== undefined ? entry.key : entry.id;
+        if (k !== undefined && k !== null && String(k).length > 0 && entry.disabled !== true && entry.enabled !== false) {
+          varOverrides[String(k)] = toVarString(entry.value);
+        }
+      });
+    } else if (rawVars && typeof rawVars === 'object') {
+      Object.keys(rawVars).forEach(function(k) {
+        varOverrides[k] = toVarString(rawVars[k]);
+      });
+    }
+
+    const rawResult = __ceptraRunRequestSync(JSON.stringify({
+      target: target,
+      variables: varOverrides,
+      env: envMap,
+      col: colMap
+    }));
+    const parsed = JSON.parse(rawResult || '{}');
+
+    // Propagate variable mutations made by the sub-request back into the calling script's live scopes
+    if (parsed.envUpdates && typeof parsed.envUpdates === 'object') {
+      Object.keys(parsed.envUpdates).forEach(function(k) { environmentScope.set(k, parsed.envUpdates[k]); });
+    }
+    if (Array.isArray(parsed.envUnsets)) {
+      parsed.envUnsets.forEach(function(k) { environmentScope.unset(k); });
+    }
+    if (parsed.colUpdates && typeof parsed.colUpdates === 'object') {
+      Object.keys(parsed.colUpdates).forEach(function(k) { collectionScope.set(k, parsed.colUpdates[k]); });
+    }
+    if (Array.isArray(parsed.colUnsets)) {
+      parsed.colUnsets.forEach(function(k) { collectionScope.unset(k); });
+    }
+
+    const err = parsed.error ? new Error(parsed.error) : null;
+    const resObj = (!err && parsed.response) ? buildResponseObject(parsed.response) : null;
+
+    if (typeof callback === 'function') {
+      callback(err, resObj);
+      return Promise.resolve(resObj);
+    }
+    return err ? Promise.reject(err) : Promise.resolve(resObj);
+  }
+
+  const pmExecution = {
+    get location() { return makeExecutionLocation(); },
+    setNextRequest: function(name) {
+      hasNextRequestOverride = true;
+      nextRequestOverride = (name === null || name === undefined) ? null : String(name);
+      if (nextRequestOverride === null) {
+        __ceptraLog('info', 'pm.execution.setNextRequest(null) — will stop collection run after this request.');
+      } else {
+        __ceptraLog('info', 'pm.execution.setNextRequest("' + nextRequestOverride + '")');
+      }
+    },
+    skipRequest: function() {
+      if (String(init.phase || '') === 'prerequest') {
+        requestSkipped = true;
+        __ceptraLog('info', 'Request skipped via pm.execution.skipRequest().');
+      } else {
+        __ceptraLog('warn', 'pm.execution.skipRequest() is only supported in Pre-request scripts.');
+      }
+    },
+    runRequest: pmRunRequest
+  };
+
   global.pm = {
     info: {
       eventName: String(init.phase || 'test'),
@@ -2016,16 +2275,7 @@ public enum APIScriptRuntime {
     test: pmTest,
     expect: function(actual, message) { return createExpect(actual, message); },
     sendRequest: pmSendRequest,
-    execution: {
-      location: [String(init.requestName || '')],
-      setNextRequest: function(name) {
-        hasNextRequestOverride = true;
-        nextRequestOverride = (name === null || name === undefined) ? null : String(name);
-      },
-      skipRequest: function() {
-        __ceptraLog('info', 'pm.execution.skipRequest() called.');
-      }
-    }
+    execution: pmExecution
   };
 
   // Legacy Postman script globals (`postman.*`, `tests[...]`, `data`, `iteration`, `responseBody`, `responseCode`, `environment`)
@@ -2082,6 +2332,7 @@ public enum APIScriptRuntime {
       headerUpserts: headerUpserts,
       headerRemovals: Array.from(headerRemovals),
       tests: testResults,
+      requestSkipped: requestSkipped,
       hasNextRequestOverride: hasNextRequestOverride,
       nextRequestOverride: nextRequestOverride
     });

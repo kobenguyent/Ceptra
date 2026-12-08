@@ -867,10 +867,13 @@ extension AppState {
         }
         let req = ctx.request
         let auth = ctx.effectiveAuth
-        let colID = ctx.collection.id
+        let currentCol = ctx.collection
+        let colID = currentCol.id
         let envID = effectiveEnv?.id
-        let ancestorScripts = ctx.collection.ancestorScriptUnits(forRequestID: req.id)
-        let ancestorHeaders = ctx.collection.inheritedEffectiveHeaders(forRequestID: req.id)
+        let folderPath = currentCol.folderPath(forRequestID: req.id)
+        let ancestorScripts = currentCol.ancestorScriptUnits(forRequestID: req.id)
+        let ancestorHeaders = currentCol.inheritedEffectiveHeaders(forRequestID: req.id)
+        let allCols = apiCollections
         let opts = apiRunOptions
 
         apiExecutionTask = Task { [weak self] in
@@ -880,9 +883,13 @@ extension AppState {
                 variables: mergedVars,
                 collectionVariables: colVars,
                 environmentVariables: envVars,
+                collectionName: currentCol.name,
+                folderPath: folderPath,
                 inheritedHeaders: ancestorHeaders,
                 inheritedPreRequestScripts: ancestorScripts.preScripts,
                 inheritedPostResponseScripts: ancestorScripts.postScripts,
+                currentCollection: currentCol,
+                availableCollections: allCols,
                 options: opts
             )
             guard let self, !Task.isCancelled else { return }
@@ -909,6 +916,7 @@ extension AppState {
         apiCollectionRunProgress = (0, max(1, totalExpected))
         let effectiveEnv = effectiveAPIEnvironment(for: col).environment
         let envID = effectiveEnv?.id
+        let allCols = apiCollections
         let opts = apiRunOptions
 
         apiExecutionTask = Task { [weak self] in
@@ -917,6 +925,7 @@ extension AppState {
                 col,
                 folderID: folderID,
                 environment: effectiveEnv,
+                availableCollections: allCols,
                 options: opts,
                 onProgress: { [weak weakSelf] completed, total, latest in
                     Task { @MainActor in
@@ -970,7 +979,8 @@ extension AppState {
             }
             self.isAPIRunning = false
             self.apiCollectionRunProgress = nil
-            self.showBanner("Ran \(outcome.summary.collectionName): \(outcome.summary.passedCount) passed, \(outcome.summary.failedCount) failed (\(outcome.summary.totalDurationMs)ms)", isError: outcome.summary.failedCount > 0)
+            let skippedText = outcome.summary.skippedCount > 0 ? ", \(outcome.summary.skippedCount) skipped" : ""
+            self.showBanner("Ran \(outcome.summary.collectionName): \(outcome.summary.passedCount) passed, \(outcome.summary.failedCount) failed\(skippedText) (\(outcome.summary.totalDurationMs)ms)", isError: outcome.summary.failedCount > 0)
         }
     }
 
