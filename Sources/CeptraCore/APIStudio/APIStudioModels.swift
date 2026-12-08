@@ -1650,22 +1650,184 @@ public struct APICollectionRunSummary: Identifiable, Codable, Equatable, Sendabl
     }
 }
 
+public enum APIStudioTabTarget: Codable, Equatable, Hashable, Sendable {
+    case collection(UUID)
+    case folder(collectionID: UUID, folderID: UUID)
+    case request(collectionID: UUID, requestID: UUID)
+
+    public var collectionID: UUID {
+        switch self {
+        case .collection(let cid): return cid
+        case .folder(let cid, _): return cid
+        case .request(let cid, _): return cid
+        }
+    }
+
+    public var folderID: UUID? {
+        if case .folder(_, let fid) = self { return fid }
+        return nil
+    }
+
+    public var requestID: UUID? {
+        if case .request(_, let rid) = self { return rid }
+        return nil
+    }
+
+    public var stableKey: String {
+        switch self {
+        case .collection(let cid): return "col:\(cid.uuidString)"
+        case .folder(let cid, let fid): return "fld:\(cid.uuidString):\(fid.uuidString)"
+        case .request(let cid, let rid): return "req:\(cid.uuidString):\(rid.uuidString)"
+        }
+    }
+}
+
+public struct APIStudioTab: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public let id: UUID
+    public var target: APIStudioTabTarget
+    public var requestSubTabRaw: String
+    public var responseSubTabRaw: String
+
+    public init(
+        id: UUID = UUID(),
+        target: APIStudioTabTarget,
+        requestSubTabRaw: String = "Params",
+        responseSubTabRaw: String = "Body"
+    ) {
+        self.id = id
+        self.target = target
+        self.requestSubTabRaw = requestSubTabRaw
+        self.responseSubTabRaw = responseSubTabRaw
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, target, requestSubTabRaw, responseSubTabRaw
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        target = try c.decode(APIStudioTabTarget.self, forKey: .target)
+        requestSubTabRaw = try c.decodeIfPresent(String.self, forKey: .requestSubTabRaw) ?? "Params"
+        responseSubTabRaw = try c.decodeIfPresent(String.self, forKey: .responseSubTabRaw) ?? "Body"
+    }
+}
+
+public struct APIStudioTabDisplayInfo: Equatable, Hashable, Sendable {
+    public let title: String
+    public let relativePath: String
+    public let method: APIHTTPMethod?
+
+    public init(title: String, relativePath: String, method: APIHTTPMethod? = nil) {
+        self.title = title
+        self.relativePath = relativePath
+        self.method = method
+    }
+}
+
+public enum APIStudioTabManager {
+    public static func isValid(target: APIStudioTabTarget, in collections: [APICollection]) -> Bool {
+        guard let col = collections.first(where: { $0.id == target.collectionID }) else { return false }
+        switch target {
+        case .collection:
+            return true
+        case .folder(_, let fid):
+            return col.folder(withID: fid) != nil
+        case .request(_, let rid):
+            return col.request(withID: rid) != nil
+        }
+    }
+
+    public static func displayInfo(for target: APIStudioTabTarget, in collections: [APICollection]) -> APIStudioTabDisplayInfo? {
+        guard let col = collections.first(where: { $0.id == target.collectionID }) else { return nil }
+        switch target {
+        case .collection:
+            return APIStudioTabDisplayInfo(title: col.name, relativePath: col.name, method: nil)
+        case .folder(_, let fid):
+            guard let folder = col.folder(withID: fid) else { return nil }
+            let path = col.ancestorPath(forFolderID: fid).joined(separator: "/")
+            return APIStudioTabDisplayInfo(title: folder.name, relativePath: path, method: nil)
+        case .request(_, let rid):
+            guard let found = col.request(withID: rid) else { return nil }
+            let folderPath = col.folderPath(forRequestID: rid)
+            let parts = [col.name]
+                + (folderPath.isEmpty ? [] : folderPath.components(separatedBy: " / "))
+                + [found.request.name]
+            return APIStudioTabDisplayInfo(
+                title: found.request.name,
+                relativePath: parts.joined(separator: "/"),
+                method: found.request.method
+            )
+        }
+    }
+
+    /// Removes tabs whose target no longer exists in `collections`, deduplicates by `target`,
+    /// and ensures `activeTabID` points to a surviving tab (if any remain).
+    public static func sanitizedTabs(
+        _ tabs: [APIStudioTab],
+        activeTabID: UUID?,
+        collections: [APICollection]
+    ) -> (tabs: [APIStudioTab], activeTabID: UUID?) {
+        var surviving: [APIStudioTab] = []
+        var seenTargets: Set<APIStudioTabTarget> = []
+        var oldActiveIdx: Int? = nil
+
+        for (idx, tab) in tabs.enumerated() {
+            if tab.id == activeTabID { oldActiveIdx = idx }
+            guard isValid(target: tab.target, in: collections),
+                  seenTargets.insert(tab.target).inserted else { continue }
+            surviving.append(tab)
+        }
+
+        let resolvedActive: UUID?
+        if let activeTabID, surviving.contains(where: { $0.id == activeTabID }) {
+            resolvedActive = activeTabID
+        } else if let oldActiveIdx, !surviving.isEmpty {
+            let clamped = min(max(0, oldActiveIdx - 1), surviving.count - 1)
+            resolvedActive = surviving[clamped].id
+        } else {
+            resolvedActive = surviving.first?.id
+        }
+        return (surviving, resolvedActive)
+    }
+}
+
 public struct APIStudioWorkspaceData: Codable, Equatable, Sendable {
     public var version: Int
     public var collections: [APICollection]
     public var environments: [APIEnvironment]
     public var activeEnvironmentID: UUID?
+    public var openTabs: [APIStudioTab]
+    public var activeTabID: UUID?
 
     public init(
         version: Int = 1,
         collections: [APICollection] = [],
         environments: [APIEnvironment] = [],
-        activeEnvironmentID: UUID? = nil
+        activeEnvironmentID: UUID? = nil,
+        openTabs: [APIStudioTab] = [],
+        activeTabID: UUID? = nil
     ) {
         self.version = version
         self.collections = collections
         self.environments = environments
         self.activeEnvironmentID = activeEnvironmentID
+        self.openTabs = openTabs
+        self.activeTabID = activeTabID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case version, collections, environments, activeEnvironmentID, openTabs, activeTabID
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        collections = try c.decodeIfPresent([APICollection].self, forKey: .collections) ?? []
+        environments = try c.decodeIfPresent([APIEnvironment].self, forKey: .environments) ?? []
+        activeEnvironmentID = try c.decodeIfPresent(UUID.self, forKey: .activeEnvironmentID)
+        openTabs = try c.decodeIfPresent([APIStudioTab].self, forKey: .openTabs) ?? []
+        activeTabID = try c.decodeIfPresent(UUID.self, forKey: .activeTabID)
     }
 }
 

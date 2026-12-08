@@ -250,6 +250,11 @@ final class AppState: ObservableObject {
     @Published var apiSelectedFolderID: UUID? = nil
     @Published var apiSelectedRequestID: UUID? = nil
     @Published var apiSelectionTarget: APIStudioSelectionTarget? = nil
+    @Published var apiOpenTabs: [APIStudioTab] = []
+    @Published var apiActiveTabID: UUID? = nil
+    @Published var apiRecentlyClosedTabs: [APIStudioTab] = []
+    @Published var apiResultsByRequestID: [UUID: APIExecutionResult] = [:]
+    @Published var apiRunningRequestIDs: Set<UUID> = []
     @Published var apiLastResult: APIExecutionResult? = nil
     @Published var apiCollectionRunSummary: APICollectionRunSummary? = nil
     @Published var apiCollectionRunProgress: (completed: Int, total: Int)? = nil
@@ -278,6 +283,7 @@ final class AppState: ObservableObject {
     let aiConversationStore = AIConversationStore()
     let apiStudioStore = APIStudioStore()
     var apiExecutionTask: Task<Void, Never>? = nil
+    var apiRequestExecutionTasks: [UUID: Task<Void, Never>] = [:]
     let mobileDeviceBridge: any MobileDeviceTransport = MobileCLIDeviceBridge()
     var mobileRefreshTask: Task<Void, Never>? = nil
     var mobileUSBMonitorTask: Task<Void, Never>? = nil

@@ -4,11 +4,7 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-enum APIStudioSelectionTarget: Equatable, Hashable {
-    case collection(UUID)
-    case folder(collectionID: UUID, folderID: UUID)
-    case request(collectionID: UUID, requestID: UUID)
-}
+typealias APIStudioSelectionTarget = APIStudioTabTarget
 
 enum APIVariableEditTarget: Equatable, Hashable {
     case environment(UUID)
@@ -80,25 +76,43 @@ extension AppState {
     }
 
     func loadAPIStudioForCurrentWorkspace() {
+        cancelAPIExecution()
         let loaded = apiStudioStore.load(workspaceRoot: workspace?.rootURL)
         apiCollections = loaded.collections
         apiEnvironments = loaded.environments
         apiActiveEnvironmentID = loaded.activeEnvironmentID
             ?? loaded.environments.first?.id
-        apiSelectedCollectionID = loaded.collections.first?.id
-        apiSelectedFolderID = nil
-        let firstReqID = loaded.collections.first?.flattenedRequests().first?.request.id
-        apiSelectedRequestID = firstReqID
-        if let cid = apiSelectedCollectionID, let rid = firstReqID {
-            apiSelectionTarget = .request(collectionID: cid, requestID: rid)
-        } else if let cid = apiSelectedCollectionID {
-            apiSelectionTarget = .collection(cid)
-        } else {
-            apiSelectionTarget = nil
-        }
+        apiRecentlyClosedTabs = []
+        apiResultsByRequestID = [:]
         apiLastResult = nil
         apiCollectionRunSummary = nil
         apiExecutionHistory = []
+
+        let sanitized = APIStudioTabManager.sanitizedTabs(
+            loaded.openTabs,
+            activeTabID: loaded.activeTabID,
+            collections: loaded.collections
+        )
+        if !sanitized.tabs.isEmpty {
+            apiOpenTabs = sanitized.tabs
+            if let activeID = sanitized.activeTabID {
+                activateAPITab(id: activeID, persist: false)
+            } else {
+                clearAPISelection()
+            }
+        } else {
+            apiOpenTabs = []
+            apiActiveTabID = nil
+            if let firstCol = loaded.collections.first {
+                if let firstReqID = firstCol.flattenedRequests().first?.request.id {
+                    openAPITab(for: .request(collectionID: firstCol.id, requestID: firstReqID), persist: false)
+                } else {
+                    openAPITab(for: .collection(firstCol.id), persist: false)
+                }
+            } else {
+                clearAPISelection()
+            }
+        }
         apiHasLoadedStudio = true
     }
 
@@ -113,7 +127,9 @@ extension AppState {
             version: 1,
             collections: apiCollections,
             environments: apiEnvironments,
-            activeEnvironmentID: apiActiveEnvironmentID
+            activeEnvironmentID: apiActiveEnvironmentID,
+            openTabs: apiOpenTabs,
+            activeTabID: apiActiveTabID
         )
         apiStudioStore.save(payload, workspaceRoot: workspace?.rootURL)
     }
@@ -198,28 +214,212 @@ extension AppState {
         )
     }
 
-    func selectAPICollection(id: UUID) {
-        apiSelectedCollectionID = id
+    // MARK: - Multi-Tab Management
+
+    var activeAPITab: APIStudioTab? {
+        guard let activeID = apiActiveTabID else { return nil }
+        return apiOpenTabs.first(where: { $0.id == activeID })
+    }
+
+    var isAPICollectionRunning: Bool {
+        apiCollectionRunProgress != nil
+    }
+
+    func isAPIRequestRunning(_ requestID: UUID) -> Bool {
+        apiRunningRequestIDs.contains(requestID)
+    }
+
+    private func syncAPIRunningState() {
+        isAPIRunning = !apiRunningRequestIDs.isEmpty || apiCollectionRunProgress != nil
+    }
+
+    private func clearAPISelection() {
+        apiActiveTabID = nil
+        apiSelectionTarget = nil
         apiSelectedFolderID = nil
         apiSelectedRequestID = nil
-        apiSelectionTarget = .collection(id)
+        apiLastResult = nil
+    }
+
+    private func applySelection(for target: APIStudioTabTarget) {
+        apiSelectionTarget = target
+        switch target {
+        case .collection(let cid):
+            apiSelectedCollectionID = cid
+            apiSelectedFolderID = nil
+            apiSelectedRequestID = nil
+        case .folder(let cid, let fid):
+            apiSelectedCollectionID = cid
+            apiSelectedFolderID = fid
+            apiSelectedRequestID = nil
+        case .request(let cid, let rid):
+            apiSelectedCollectionID = cid
+            apiSelectedFolderID = nil
+            apiSelectedRequestID = rid
+            apiLastResult = apiResultsByRequestID[rid]
+                ?? apiExecutionHistory.first(where: { $0.requestID == rid })
+        }
+    }
+
+    @discardableResult
+    func openAPITab(for target: APIStudioTabTarget, persist: Bool = true) -> APIStudioTab {
+        if let existing = apiOpenTabs.first(where: { $0.target == target }) {
+            activateAPITab(id: existing.id, persist: persist)
+            return existing
+        }
+        let tab = APIStudioTab(target: target)
+        apiOpenTabs.append(tab)
+        apiRecentlyClosedTabs.removeAll { $0.target == target }
+        activateAPITab(id: tab.id, persist: persist)
+        return tab
+    }
+
+    func activateAPITab(id: UUID, persist: Bool = true) {
+        guard let tab = apiOpenTabs.first(where: { $0.id == id }) else { return }
+        apiActiveTabID = tab.id
+        applySelection(for: tab.target)
+        if persist && apiHasLoadedStudio {
+            saveAPIStudio()
+        }
+    }
+
+    func updateActiveAPITabSubTabs(requestTab: String? = nil, responseTab: String? = nil) {
+        guard let activeID = apiActiveTabID,
+              let idx = apiOpenTabs.firstIndex(where: { $0.id == activeID }) else { return }
+        var changed = false
+        if let requestTab, apiOpenTabs[idx].requestSubTabRaw != requestTab {
+            apiOpenTabs[idx].requestSubTabRaw = requestTab
+            changed = true
+        }
+        if let responseTab, apiOpenTabs[idx].responseSubTabRaw != responseTab {
+            apiOpenTabs[idx].responseSubTabRaw = responseTab
+            changed = true
+        }
+        if changed && apiHasLoadedStudio {
+            saveAPIStudio()
+        }
+    }
+
+    func openNewAPIRequestTab() {
+        ensureAPIStudioLoaded()
+        if case .folder(let cid, let fid) = apiSelectionTarget {
+            _ = addAPIRequest(inCollection: cid, folderID: fid)
+            return
+        }
+        if let col = selectedAPICollection ?? apiCollections.first {
+            _ = addAPIRequest(inCollection: col.id)
+            return
+        }
+        _ = createAPICollection()
+    }
+
+    func moveAPITab(fromIndex: Int, toIndex: Int) {
+        if TabReorderEngine.move(&apiOpenTabs, fromIndex: fromIndex, toIndex: toIndex) {
+            saveAPIStudio()
+        }
+    }
+
+    func selectAdjacentAPITab(offset: Int) {
+        guard apiOpenTabs.count > 1 else { return }
+        let currentIdx = apiActiveTabID.flatMap { aid in apiOpenTabs.firstIndex(where: { $0.id == aid }) } ?? 0
+        let count = apiOpenTabs.count
+        let nextIdx = ((currentIdx + offset) % count + count) % count
+        activateAPITab(id: apiOpenTabs[nextIdx].id)
+    }
+
+    private func applyAPITabClose(_ action: TabBatchCloseAction) {
+        let result = TabReorderEngine.applyClose(
+            apiOpenTabs,
+            activeID: apiActiveTabID?.uuidString,
+            action: action,
+            id: { $0.id.uuidString }
+        )
+        guard !result.closed.isEmpty else { return }
+
+        for closed in result.closed {
+            apiRecentlyClosedTabs.removeAll { $0.target == closed.target }
+            apiRecentlyClosedTabs.append(closed)
+        }
+        if apiRecentlyClosedTabs.count > 25 {
+            apiRecentlyClosedTabs.removeFirst(apiRecentlyClosedTabs.count - 25)
+        }
+
+        apiOpenTabs = result.remaining
+        if let nextIDStr = result.nextActiveID, let nextID = UUID(uuidString: nextIDStr) {
+            activateAPITab(id: nextID, persist: false)
+        } else {
+            clearAPISelection()
+        }
+        saveAPIStudio()
+    }
+
+    func closeAPITab(id: UUID) {
+        applyAPITabClose(.single(id: id.uuidString))
+    }
+
+    func closeOtherAPITabs(keeping id: UUID) {
+        applyAPITabClose(.others(keepingID: id.uuidString))
+    }
+
+    func closeAPITabsToRight(of id: UUID) {
+        applyAPITabClose(.toRight(ofID: id.uuidString))
+    }
+
+    func closeAPITabsToLeft(of id: UUID) {
+        applyAPITabClose(.toLeft(ofID: id.uuidString))
+    }
+
+    func closeAllAPITabs() {
+        applyAPITabClose(.all)
+    }
+
+    func reopenLastClosedAPITab() {
+        while let candidate = apiRecentlyClosedTabs.popLast() {
+            if APIStudioTabManager.isValid(target: candidate.target, in: apiCollections) {
+                if let existing = apiOpenTabs.first(where: { $0.target == candidate.target }) {
+                    activateAPITab(id: existing.id)
+                } else {
+                    apiOpenTabs.append(candidate)
+                    activateAPITab(id: candidate.id)
+                }
+                return
+            }
+        }
+    }
+
+    func pruneInvalidAPITabs(persist: Bool = false) {
+        apiRecentlyClosedTabs.removeAll { !APIStudioTabManager.isValid(target: $0.target, in: apiCollections) }
+        let sanitized = APIStudioTabManager.sanitizedTabs(
+            apiOpenTabs,
+            activeTabID: apiActiveTabID,
+            collections: apiCollections
+        )
+        apiOpenTabs = sanitized.tabs
+        if let nextID = sanitized.activeTabID {
+            activateAPITab(id: nextID, persist: persist)
+        } else {
+            clearAPISelection()
+            if apiCollections.isEmpty {
+                apiSelectedCollectionID = nil
+            } else if let cid = apiSelectedCollectionID, !apiCollections.contains(where: { $0.id == cid }) {
+                apiSelectedCollectionID = apiCollections.first?.id
+            }
+            if persist && apiHasLoadedStudio {
+                saveAPIStudio()
+            }
+        }
+    }
+
+    func selectAPICollection(id: UUID) {
+        openAPITab(for: .collection(id))
     }
 
     func selectAPIFolder(id: UUID, inCollection collectionID: UUID) {
-        apiSelectedCollectionID = collectionID
-        apiSelectedFolderID = id
-        apiSelectedRequestID = nil
-        apiSelectionTarget = .folder(collectionID: collectionID, folderID: id)
+        openAPITab(for: .folder(collectionID: collectionID, folderID: id))
     }
 
     func selectAPIRequest(id: UUID, inCollection collectionID: UUID) {
-        apiSelectedCollectionID = collectionID
-        apiSelectedFolderID = nil
-        apiSelectedRequestID = id
-        apiSelectionTarget = .request(collectionID: collectionID, requestID: id)
-        if let prev = apiExecutionHistory.first(where: { $0.requestID == id }) {
-            apiLastResult = prev
-        }
+        openAPITab(for: .request(collectionID: collectionID, requestID: id))
     }
 
     func pinEnvironment(_ environmentID: UUID?, forCollection collectionID: UUID) {
@@ -486,20 +686,7 @@ extension AppState {
 
     func deleteAPICollection(id: UUID) {
         apiCollections.removeAll(where: { $0.id == id })
-        if apiSelectedCollectionID == id {
-            if let first = apiCollections.first {
-                if let rid = first.flattenedRequests().first?.request.id {
-                    selectAPIRequest(id: rid, inCollection: first.id)
-                } else {
-                    selectAPICollection(id: first.id)
-                }
-            } else {
-                apiSelectedCollectionID = nil
-                apiSelectedFolderID = nil
-                apiSelectedRequestID = nil
-                apiSelectionTarget = nil
-            }
-        }
+        pruneInvalidAPITabs(persist: false)
         saveAPIStudio()
     }
 
@@ -530,15 +717,7 @@ extension AppState {
     func deleteAPIFolder(collectionID: UUID, folderID: UUID) {
         guard let idx = apiCollections.firstIndex(where: { $0.id == collectionID }) else { return }
         apiCollections[idx].removeFolder(id: folderID)
-        if apiSelectedFolderID == folderID {
-            selectAPICollection(id: collectionID)
-        } else if let rid = apiSelectedRequestID, apiCollections[idx].request(withID: rid) == nil {
-            if let fallback = apiCollections[idx].flattenedRequests().first?.request.id {
-                selectAPIRequest(id: fallback, inCollection: collectionID)
-            } else {
-                selectAPICollection(id: collectionID)
-            }
-        }
+        pruneInvalidAPITabs(persist: false)
         saveAPIStudio()
     }
 
@@ -586,14 +765,13 @@ extension AppState {
 
     func deleteAPIRequest(id: UUID, inCollection collectionID: UUID) {
         guard let idx = apiCollections.firstIndex(where: { $0.id == collectionID }) else { return }
+        apiRequestExecutionTasks[id]?.cancel()
+        apiRequestExecutionTasks.removeValue(forKey: id)
+        apiRunningRequestIDs.remove(id)
+        apiResultsByRequestID.removeValue(forKey: id)
+        syncAPIRunningState()
         apiCollections[idx].removeRequest(id: id)
-        if apiSelectedRequestID == id {
-            if let fallback = apiCollections[idx].flattenedRequests().first?.request.id {
-                selectAPIRequest(id: fallback, inCollection: collectionID)
-            } else {
-                selectAPICollection(id: collectionID)
-            }
-        }
+        pruneInvalidAPITabs(persist: false)
         saveAPIStudio()
     }
 
@@ -719,6 +897,7 @@ extension AppState {
         apiCollections = outcome.collections
         apiEnvironments = outcome.environments
         pendingAPIImportPlan = nil
+        pruneInvalidAPITabs(persist: false)
 
         if let cid = outcome.summary.lastTouchedCollectionID,
            let col = apiCollections.first(where: { $0.id == cid }) {
@@ -846,9 +1025,11 @@ extension AppState {
 
     func sendSelectedAPIRequest() {
         guard let ctx = selectedAPIRequestContext else { return }
-        apiExecutionTask?.cancel()
-        isAPIRunning = true
-        apiCollectionRunProgress = nil
+        let req = ctx.request
+        apiRequestExecutionTasks[req.id]?.cancel()
+        apiRunningRequestIDs.insert(req.id)
+        syncAPIRunningState()
+
         let effectiveEnv = effectiveAPIEnvironment(for: ctx.collection).environment
         let mergedVars = APIVariableResolver.mergedVariables(collection: ctx.collection, environment: effectiveEnv)
         var colVars: [String: String] = [:]
@@ -865,7 +1046,6 @@ extension AppState {
                 envVars[k] = item.effectiveValue
             }
         }
-        let req = ctx.request
         let auth = ctx.effectiveAuth
         let currentCol = ctx.collection
         let colID = currentCol.id
@@ -876,7 +1056,8 @@ extension AppState {
         let allCols = apiCollections
         let opts = apiRunOptions
 
-        apiExecutionTask = Task { [weak self] in
+        let reqID = req.id
+        apiRequestExecutionTasks[reqID] = Task { [weak self] in
             let result = await APIRequestRunner.execute(
                 request: req,
                 effectiveAuth: auth,
@@ -893,7 +1074,13 @@ extension AppState {
                 options: opts
             )
             guard let self, !Task.isCancelled else { return }
-            self.apiLastResult = result
+            self.apiRequestExecutionTasks.removeValue(forKey: reqID)
+            self.apiRunningRequestIDs.remove(reqID)
+            self.syncAPIRunningState()
+            self.apiResultsByRequestID[reqID] = result
+            if self.apiSelectedRequestID == reqID {
+                self.apiLastResult = result
+            }
             self.apiExecutionHistory.insert(result, at: 0)
             if self.apiExecutionHistory.count > 40 {
                 self.apiExecutionHistory.removeLast(self.apiExecutionHistory.count - 40)
@@ -903,17 +1090,23 @@ extension AppState {
                 collectionID: colID,
                 environmentID: envID
             )
-            self.isAPIRunning = false
         }
+    }
+
+    func cancelAPIRequest(id: UUID) {
+        apiRequestExecutionTasks[id]?.cancel()
+        apiRequestExecutionTasks.removeValue(forKey: id)
+        apiRunningRequestIDs.remove(id)
+        syncAPIRunningState()
     }
 
     func runAPICollection(collectionID: UUID, folderID: UUID? = nil) {
         guard let col = apiCollections.first(where: { $0.id == collectionID }) else { return }
         apiExecutionTask?.cancel()
-        isAPIRunning = true
         apiCollectionRunSummary = nil
         let totalExpected = folderID.flatMap { col.folder(withID: $0)?.totalRequestCount } ?? col.totalRequestCount
         apiCollectionRunProgress = (0, max(1, totalExpected))
+        syncAPIRunningState()
         let effectiveEnv = effectiveAPIEnvironment(for: col).environment
         let envID = effectiveEnv?.id
         let allCols = apiCollections
@@ -930,12 +1123,21 @@ extension AppState {
                 onProgress: { [weak weakSelf] completed, total, latest in
                     Task { @MainActor in
                         weakSelf?.apiCollectionRunProgress = (completed, total)
-                        weakSelf?.apiLastResult = latest
+                        weakSelf?.apiResultsByRequestID[latest.requestID] = latest
+                        if weakSelf?.apiSelectedRequestID == latest.requestID {
+                            weakSelf?.apiLastResult = latest
+                        }
                     }
                 }
             )
             guard let self, !Task.isCancelled else { return }
             self.apiCollectionRunSummary = outcome.summary
+            for res in outcome.summary.results {
+                self.apiResultsByRequestID[res.requestID] = res
+            }
+            if let activeReqID = self.apiSelectedRequestID, let latest = self.apiResultsByRequestID[activeReqID] {
+                self.apiLastResult = latest
+            }
             self.apiExecutionHistory.insert(contentsOf: outcome.summary.results.reversed(), at: 0)
             if self.apiExecutionHistory.count > 60 {
                 self.apiExecutionHistory.removeLast(self.apiExecutionHistory.count - 60)
@@ -977,8 +1179,9 @@ extension AppState {
             if didPersistVarChanges {
                 self.saveAPIStudio()
             }
-            self.isAPIRunning = false
+            self.apiExecutionTask = nil
             self.apiCollectionRunProgress = nil
+            self.syncAPIRunningState()
             let skippedText = outcome.summary.skippedCount > 0 ? ", \(outcome.summary.skippedCount) skipped" : ""
             self.showBanner("Ran \(outcome.summary.collectionName): \(outcome.summary.passedCount) passed, \(outcome.summary.failedCount) failed\(skippedText) (\(outcome.summary.totalDurationMs)ms)", isError: outcome.summary.failedCount > 0)
         }
@@ -987,8 +1190,13 @@ extension AppState {
     func cancelAPIExecution() {
         apiExecutionTask?.cancel()
         apiExecutionTask = nil
-        isAPIRunning = false
+        for (_, task) in apiRequestExecutionTasks {
+            task.cancel()
+        }
+        apiRequestExecutionTasks.removeAll()
+        apiRunningRequestIDs.removeAll()
         apiCollectionRunProgress = nil
+        syncAPIRunningState()
     }
 
     private func applyExecutionVariableMutations(

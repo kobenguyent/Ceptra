@@ -2012,4 +2012,95 @@ final class APIStudioTests: XCTestCase {
         XCTAssertTrue(singleExec.allAssertionsPassed, "Logs: \(singleExec.scriptLogs)")
         XCTAssertEqual(singleExec.collectionUpdates["subReqToken"], "subreq-tok-viewer")
     }
+
+    // MARK: - 16. API Studio Multi-Tab Persistence, Sanitization, Disambiguation & Batch Close
+
+    func testAPIStudioMultiTabModelPersistenceSanitizationAndReorderClose() throws {
+        let req1 = APIRequestItem(name: "Get User", method: .get, url: "https://api.example.com/v1/users/1")
+        let req2 = APIRequestItem(name: "Get User", method: .post, url: "https://api.example.com/v2/users")
+        let reqDeleted = APIRequestItem(name: "Deleted Request", method: .delete, url: "https://api.example.com/old")
+        let v1Folder = APIFolder(name: "v1", requests: [req1])
+        let v2Folder = APIFolder(name: "v2", requests: [req2])
+        let col = APICollection(name: "Users API", folders: [v1Folder, v2Folder])
+
+        let tabCol = APIStudioTab(target: .collection(col.id))
+        let tabFolder = APIStudioTab(target: .folder(collectionID: col.id, folderID: v1Folder.id))
+        let tabReq1 = APIStudioTab(target: .request(collectionID: col.id, requestID: req1.id), requestSubTabRaw: "Headers", responseSubTabRaw: "Console")
+        let tabReq2 = APIStudioTab(target: .request(collectionID: col.id, requestID: req2.id), requestSubTabRaw: "Body", responseSubTabRaw: "Assertions")
+        let tabDupReq1 = APIStudioTab(target: .request(collectionID: col.id, requestID: req1.id))
+        let tabStale = APIStudioTab(target: .request(collectionID: col.id, requestID: reqDeleted.id))
+
+        // 1. Sanitization drops stale targets, deduplicates repeated targets, and picks deterministic active fallback
+        let sanitized = APIStudioTabManager.sanitizedTabs(
+            [tabCol, tabFolder, tabReq1, tabDupReq1, tabReq2, tabStale],
+            activeTabID: tabStale.id,
+            collections: [col]
+        )
+        XCTAssertEqual(sanitized.tabs.map(\.id), [tabCol.id, tabFolder.id, tabReq1.id, tabReq2.id])
+        XCTAssertEqual(sanitized.activeTabID, tabReq2.id)
+
+        // 2. Display info + disambiguating parent hints resolve colliding "Get User" names to "v1" and "v2"
+        let infos = try sanitized.tabs.map { tab in
+            try XCTUnwrap(APIStudioTabManager.displayInfo(for: tab.target, in: [col]))
+        }
+        let hints = TabReorderEngine.disambiguatingParentHints(
+            names: infos.map(\.title),
+            relativePaths: infos.map(\.relativePath)
+        )
+        XCTAssertNil(hints[0])
+        XCTAssertNil(hints[1])
+        XCTAssertEqual(hints[2], "v1")
+        XCTAssertEqual(hints[3], "v2")
+        XCTAssertEqual(infos[2].method, .get)
+        XCTAssertEqual(infos[3].method, .post)
+
+        // 3. Drag-reorder and batch close actions via TabReorderEngine
+        var tabs = sanitized.tabs
+        XCTAssertTrue(TabReorderEngine.move(&tabs, fromIndex: 3, toIndex: 1))
+        XCTAssertEqual(tabs.map(\.id), [tabCol.id, tabReq2.id, tabFolder.id, tabReq1.id])
+
+        let closedRight = TabReorderEngine.applyClose(
+            tabs,
+            activeID: tabReq1.id.uuidString,
+            action: .toRight(ofID: tabReq2.id.uuidString),
+            id: { $0.id.uuidString }
+        )
+        XCTAssertEqual(closedRight.remaining.map(\.id), [tabCol.id, tabReq2.id])
+        XCTAssertEqual(closedRight.closed.map(\.id), [tabFolder.id, tabReq1.id])
+        XCTAssertEqual(closedRight.nextActiveID, tabReq2.id.uuidString)
+
+        let closedOthers = TabReorderEngine.applyClose(
+            tabs,
+            activeID: tabCol.id.uuidString,
+            action: .others(keepingID: tabReq1.id.uuidString),
+            id: { $0.id.uuidString }
+        )
+        XCTAssertEqual(closedOthers.remaining.map(\.id), [tabReq1.id])
+        XCTAssertEqual(closedOthers.nextActiveID, tabReq1.id.uuidString)
+
+        // 4. APIStudioWorkspaceData persists openTabs/activeTabID AND remains backwards-compatible with legacy studio.json
+        let ws = APIStudioWorkspaceData(
+            version: 1,
+            collections: [col],
+            environments: [],
+            activeEnvironmentID: nil,
+            openTabs: sanitized.tabs,
+            activeTabID: tabReq1.id
+        )
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        let data = try enc.encode(ws)
+        let roundTripped = try dec.decode(APIStudioWorkspaceData.self, from: data)
+        XCTAssertEqual(roundTripped.openTabs, sanitized.tabs)
+        XCTAssertEqual(roundTripped.activeTabID, tabReq1.id)
+        XCTAssertEqual(roundTripped.openTabs[2].requestSubTabRaw, "Headers")
+        XCTAssertEqual(roundTripped.openTabs[2].responseSubTabRaw, "Console")
+
+        let legacyJSON = #"{"version":1,"collections":[],"environments":[]}"#
+        let decodedLegacy = try dec.decode(APIStudioWorkspaceData.self, from: Data(legacyJSON.utf8))
+        XCTAssertTrue(decodedLegacy.openTabs.isEmpty)
+        XCTAssertNil(decodedLegacy.activeTabID)
+    }
 }

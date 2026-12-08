@@ -119,50 +119,84 @@ struct CeptraApp: App {
 
                 Divider()
 
+                Button("New API Request Tab") {
+                    appState.openNewAPIRequestTab()
+                }
+                .keyboardShortcut("t", modifiers: .command)
+                .disabled(!appState.isAPIStudioVisible)
+
                 Button("Close Tab") {
-                    if let path = appState.activeTabPath {
+                    if appState.isAPIStudioVisible {
+                        if let activeID = appState.apiActiveTabID {
+                            appState.closeAPITab(id: activeID)
+                        }
+                    } else if let path = appState.activeTabPath {
                         appState.closeTab(filePath: path)
                     }
                 }
                 .keyboardShortcut("w", modifiers: .command)
-                .disabled(appState.activeTabPath == nil)
+                .disabled(appState.isAPIStudioVisible ? (appState.apiActiveTabID == nil) : (appState.activeTabPath == nil))
 
                 Button("Close Other Tabs") {
-                    if let path = appState.activeTabPath {
+                    if appState.isAPIStudioVisible {
+                        if let activeID = appState.apiActiveTabID {
+                            appState.closeOtherAPITabs(keeping: activeID)
+                        }
+                    } else if let path = appState.activeTabPath {
                         appState.closeOtherTabs(keeping: path)
                     }
                 }
                 .keyboardShortcut("w", modifiers: [.command, .option])
-                .disabled(appState.openTabs.count < 2 || appState.activeTabPath == nil)
+                .disabled(
+                    appState.isAPIStudioVisible
+                        ? (appState.apiOpenTabs.count < 2 || appState.apiActiveTabID == nil)
+                        : (appState.openTabs.count < 2 || appState.activeTabPath == nil)
+                )
 
                 Button("Close Saved Tabs") {
                     appState.closeSavedTabs()
                 }
-                .disabled(!appState.canCloseSavedTabs)
+                .disabled(appState.isAPIStudioVisible || !appState.canCloseSavedTabs)
 
                 Button("Close All Tabs") {
-                    appState.closeAllTabs()
+                    if appState.isAPIStudioVisible {
+                        appState.closeAllAPITabs()
+                    } else {
+                        appState.closeAllTabs()
+                    }
                 }
-                .disabled(appState.openTabs.isEmpty)
+                .disabled(appState.isAPIStudioVisible ? appState.apiOpenTabs.isEmpty : appState.openTabs.isEmpty)
 
                 Button("Reopen Closed Tab") {
-                    appState.reopenLastClosedTab()
+                    if appState.isAPIStudioVisible {
+                        appState.reopenLastClosedAPITab()
+                    } else {
+                        appState.reopenLastClosedTab()
+                    }
                 }
-                .disabled(appState.recentlyClosedTabPaths.isEmpty)
+                .disabled(appState.isAPIStudioVisible ? appState.apiRecentlyClosedTabs.isEmpty : appState.recentlyClosedTabPaths.isEmpty)
 
                 Divider()
 
                 Button("Previous Tab") {
-                    appState.selectAdjacentTab(offset: -1)
+                    if appState.isAPIStudioVisible {
+                        appState.selectAdjacentAPITab(offset: -1)
+                    } else {
+                        appState.selectAdjacentTab(offset: -1)
+                    }
                 }
                 .keyboardShortcut("[", modifiers: [.command, .shift])
-                .disabled(appState.openTabs.count < 2)
+                .disabled(appState.isAPIStudioVisible ? (appState.apiOpenTabs.count < 2) : (appState.openTabs.count < 2))
 
                 Button("Next Tab") {
-                    appState.selectAdjacentTab(offset: 1)
+                    if appState.isAPIStudioVisible {
+                        appState.selectAdjacentAPITab(offset: 1)
+                    } else {
+                        appState.selectAdjacentTab(offset: 1)
+                    }
                 }
                 .keyboardShortcut("]", modifiers: [.command, .shift])
-                .disabled(appState.openTabs.count < 2)
+                .disabled(appState.isAPIStudioVisible ? (appState.apiOpenTabs.count < 2) : (appState.openTabs.count < 2))
             }
 
             CommandMenu("Debug") {

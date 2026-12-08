@@ -98,8 +98,15 @@ struct APIStudioView: View {
                         onDoubleClick: { sidebarWidth = 248 }
                     )
 
-                    mainStageView
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    VStack(spacing: 0) {
+                        if !appState.apiCollections.isEmpty {
+                            APIStudioTabBar(onRevealInSidebar: revealTargetInSidebar)
+                        }
+
+                        mainStageView
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
@@ -107,10 +114,20 @@ struct APIStudioView: View {
         .onAppear {
             appState.ensureAPIStudioLoaded()
             syncDefaultExpansion()
+            syncSubTabsFromActiveAPITab()
             selectedSnippetLang = defaultSnippetLanguageForFramework()
         }
         .onChange(of: appState.apiCollections.map(\.id)) { _, _ in
             syncDefaultExpansion()
+        }
+        .onChange(of: appState.apiActiveTabID) { _, _ in
+            syncSubTabsFromActiveAPITab()
+        }
+        .onChange(of: activeRequestTab) { _, newTab in
+            appState.updateActiveAPITabSubTabs(requestTab: newTab.rawValue)
+        }
+        .onChange(of: activeResponseTab) { _, newTab in
+            appState.updateActiveAPITabSubTabs(responseTab: newTab.rawValue)
         }
         .onChange(of: appState.apiCollectionRunSummary?.id) { _, newID in
             if newID != nil {
@@ -225,34 +242,96 @@ struct APIStudioView: View {
                 emptyWorkspaceStage
             }
 
-        case .request, .none:
+        case .request:
             if let ctx = appState.selectedAPIRequestContext {
                 requestAndResponseStage(collection: ctx.collection, request: ctx.request, effectiveAuth: ctx.effectiveAuth)
-            } else if let col = appState.selectedAPICollection {
-                containerStageWithOptionalRunner {
-                    APICollectionEditorView(
-                        collection: col,
-                        onRunCollection: {
-                            showCollectionRunnerPane = true
-                            appState.runAPICollection(collectionID: col.id)
-                        },
-                        onAddRequest: {
-                            expandedCollectionIDs.insert(col.id)
-                            _ = appState.addAPIRequest(inCollection: col.id)
-                        },
-                        onAddFolder: {
-                            expandedCollectionIDs.insert(col.id)
-                            if let f = appState.addAPIFolder(inCollection: col.id) {
-                                expandedFolderIDs.insert(f.id)
-                            }
-                        },
-                        onOpenEnvironmentManager: {
-                            showingEnvironmentSheet = true
-                        }
-                    )
-                }
-            } else {
+            } else if appState.apiCollections.isEmpty {
                 emptyWorkspaceStage
+            } else {
+                noOpenTabsStage
+            }
+
+        case .none:
+            if appState.apiCollections.isEmpty {
+                emptyWorkspaceStage
+            } else {
+                noOpenTabsStage
+            }
+        }
+    }
+
+    private var noOpenTabsStage: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "square.on.square.dashed")
+                .font(.system(size: 32, weight: .light))
+                .foregroundStyle(CeptraTheme.textMuted)
+            Text("No Open Tabs")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(CeptraTheme.textPrimary)
+            Text("Select any collection, folder, or request from the sidebar, or open a new tab.")
+                .font(.system(size: 12))
+                .foregroundStyle(CeptraTheme.textSecondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 340)
+
+            HStack(spacing: 8) {
+                Button {
+                    appState.openNewAPIRequestTab()
+                } label: {
+                    Label("New Request Tab (⌘T)", systemImage: "plus")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(CeptraTheme.accent)
+                .controlSize(.regular)
+
+                if !appState.apiRecentlyClosedTabs.isEmpty {
+                    Button {
+                        appState.reopenLastClosedAPITab()
+                    } label: {
+                        Label("Reopen Closed Tab", systemImage: "arrow.uturn.backward")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                }
+            }
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(CeptraTheme.canvasBG)
+    }
+
+    private func syncSubTabsFromActiveAPITab() {
+        guard let tab = appState.activeAPITab else { return }
+        if let reqTab = RequestEditorTab(rawValue: tab.requestSubTabRaw), activeRequestTab != reqTab {
+            activeRequestTab = reqTab
+        }
+        if let respTab = ResponseViewerTab(rawValue: tab.responseSubTabRaw), activeResponseTab != respTab {
+            activeResponseTab = respTab
+        }
+    }
+
+    private func revealTargetInSidebar(_ target: APIStudioTabTarget) {
+        expandedCollectionIDs.insert(target.collectionID)
+        if let col = appState.apiCollections.first(where: { $0.id == target.collectionID }) {
+            switch target {
+            case .collection:
+                break
+            case .folder(_, let fid):
+                for id in col.allFolderIDs() {
+                    if let folder = col.folder(withID: id),
+                       id == fid || folder.folder(withID: fid) != nil {
+                        expandedFolderIDs.insert(id)
+                    }
+                }
+            case .request(_, let rid):
+                for id in col.allFolderIDs() {
+                    if let folder = col.folder(withID: id),
+                       folder.request(withID: rid, inheritedAuth: .none) != nil {
+                        expandedFolderIDs.insert(id)
+                    }
+                }
             }
         }
     }
@@ -688,7 +767,7 @@ struct APIStudioView: View {
 
             if let col = appState.selectedAPICollection {
                 Button {
-                    if appState.isAPIRunning {
+                    if appState.isAPICollectionRunning {
                         appState.cancelAPIExecution()
                     } else {
                         showCollectionRunnerPane = true
@@ -696,15 +775,15 @@ struct APIStudioView: View {
                     }
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: appState.isAPIRunning ? "stop.fill" : "play.fill")
+                        Image(systemName: appState.isAPICollectionRunning ? "stop.fill" : "play.fill")
                             .font(.system(size: 10, weight: .semibold))
-                        Text(appState.isAPIRunning ? "Stop" : "Run Collection")
+                        Text(appState.isAPICollectionRunning ? "Stop" : "Run Collection")
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4.5)
-                    .background(appState.isAPIRunning ? CeptraTheme.failure : CeptraTheme.success, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .background(appState.isAPICollectionRunning ? CeptraTheme.failure : CeptraTheme.success, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .help("Run all \(col.totalRequestCount) requests in \(col.name)")
@@ -1307,16 +1386,17 @@ struct APIStudioView: View {
                             appState.sendSelectedAPIRequest()
                         }
 
+                        let isThisRequestRunning = appState.isAPIRequestRunning(request.id)
                         Button {
-                            if appState.isAPIRunning {
-                                appState.cancelAPIExecution()
+                            if isThisRequestRunning {
+                                appState.cancelAPIRequest(id: request.id)
                             } else {
                                 showCollectionRunnerPane = false
                                 appState.sendSelectedAPIRequest()
                             }
                         } label: {
                             HStack(spacing: 5) {
-                                if appState.isAPIRunning {
+                                if isThisRequestRunning {
                                     ProgressView()
                                         .controlSize(.mini)
                                         .scaleEffect(0.75)
@@ -1331,7 +1411,7 @@ struct APIStudioView: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
                             .frame(height: 30)
-                            .background(appState.isAPIRunning ? CeptraTheme.failure : CeptraTheme.accent, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .background(isThisRequestRunning ? CeptraTheme.failure : CeptraTheme.accent, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
                         .buttonStyle(.plain)
                         .keyboardShortcut(.return, modifiers: .command)
@@ -2192,8 +2272,12 @@ struct APIStudioView: View {
                     LazyVStack(spacing: 3) {
                         ForEach(appState.apiExecutionHistory) { item in
                             Button {
+                                appState.apiResultsByRequestID[item.requestID] = item
+                                if let ownerCol = appState.apiCollections.first(where: { $0.request(withID: item.requestID) != nil }) {
+                                    appState.openAPITab(for: .request(collectionID: ownerCol.id, requestID: item.requestID))
+                                }
                                 appState.apiLastResult = item
-                                activeResponseTab = .body
+                                activeResponseTab = item.isSkipped ? .console : .body
                             } label: {
                                 HStack(spacing: 8) {
                                     Text(item.method.rawValue)
@@ -2623,6 +2707,10 @@ struct APIStudioView: View {
                     LazyVStack(spacing: 4) {
                         ForEach(summary.results) { item in
                             Button {
+                                appState.apiResultsByRequestID[item.requestID] = item
+                                if let ownerCol = appState.apiCollections.first(where: { $0.request(withID: item.requestID) != nil }) {
+                                    appState.openAPITab(for: .request(collectionID: ownerCol.id, requestID: item.requestID))
+                                }
                                 appState.apiLastResult = item
                                 showCollectionRunnerPane = false
                                 activeResponseTab = item.isSkipped ? .console : (item.assertionResults.isEmpty ? .body : .assertions)
