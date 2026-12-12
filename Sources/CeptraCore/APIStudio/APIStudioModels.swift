@@ -89,6 +89,7 @@ public struct APIAuthConfig: Codable, Equatable, Hashable, Sendable {
         case bearer
         case basic
         case apiKey
+        case oauth2
 
         public var id: String { rawValue }
 
@@ -99,6 +100,7 @@ public struct APIAuthConfig: Codable, Equatable, Hashable, Sendable {
             case .bearer: return "Bearer Token"
             case .basic: return "Basic Auth"
             case .apiKey: return "API Key"
+            case .oauth2: return "OAuth 2.0"
             }
         }
     }
@@ -110,6 +112,7 @@ public struct APIAuthConfig: Codable, Equatable, Hashable, Sendable {
     public var apiKeyName: String
     public var apiKeyValue: String
     public var apiKeyIn: APIKeyLocation
+    public var oauth2: APIOAuth2Config
 
     public init(
         kind: Kind = .inherit,
@@ -118,7 +121,8 @@ public struct APIAuthConfig: Codable, Equatable, Hashable, Sendable {
         basicPassword: String = "",
         apiKeyName: String = "X-API-Key",
         apiKeyValue: String = "",
-        apiKeyIn: APIKeyLocation = .header
+        apiKeyIn: APIKeyLocation = .header,
+        oauth2: APIOAuth2Config = APIOAuth2Config()
     ) {
         self.kind = kind
         self.bearerToken = bearerToken
@@ -127,10 +131,62 @@ public struct APIAuthConfig: Codable, Equatable, Hashable, Sendable {
         self.apiKeyName = apiKeyName
         self.apiKeyValue = apiKeyValue
         self.apiKeyIn = apiKeyIn
+        self.oauth2 = oauth2
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, bearerToken, basicUsername, basicPassword, apiKeyName, apiKeyValue, apiKeyIn, oauth2
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.kind = try c.decodeIfPresent(Kind.self, forKey: .kind) ?? .inherit
+        self.bearerToken = try c.decodeIfPresent(String.self, forKey: .bearerToken) ?? ""
+        self.basicUsername = try c.decodeIfPresent(String.self, forKey: .basicUsername) ?? ""
+        self.basicPassword = try c.decodeIfPresent(String.self, forKey: .basicPassword) ?? ""
+        self.apiKeyName = try c.decodeIfPresent(String.self, forKey: .apiKeyName) ?? "X-API-Key"
+        self.apiKeyValue = try c.decodeIfPresent(String.self, forKey: .apiKeyValue) ?? ""
+        self.apiKeyIn = try c.decodeIfPresent(APIKeyLocation.self, forKey: .apiKeyIn) ?? .header
+        self.oauth2 = try c.decodeIfPresent(APIOAuth2Config.self, forKey: .oauth2) ?? APIOAuth2Config()
     }
 
     public static let none = APIAuthConfig(kind: .none)
     public static let inherit = APIAuthConfig(kind: .inherit)
+
+    public static func == (lhs: APIAuthConfig, rhs: APIAuthConfig) -> Bool {
+        guard lhs.kind == rhs.kind else { return false }
+        switch lhs.kind {
+        case .inherit, .none:
+            return true
+        case .bearer:
+            return lhs.bearerToken == rhs.bearerToken
+        case .basic:
+            return lhs.basicUsername == rhs.basicUsername && lhs.basicPassword == rhs.basicPassword
+        case .apiKey:
+            return lhs.apiKeyName == rhs.apiKeyName && lhs.apiKeyValue == rhs.apiKeyValue && lhs.apiKeyIn == rhs.apiKeyIn
+        case .oauth2:
+            return lhs.oauth2.isSemanticallyEqual(to: rhs.oauth2)
+        }
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(kind)
+        switch kind {
+        case .inherit, .none:
+            break
+        case .bearer:
+            hasher.combine(bearerToken)
+        case .basic:
+            hasher.combine(basicUsername)
+            hasher.combine(basicPassword)
+        case .apiKey:
+            hasher.combine(apiKeyName)
+            hasher.combine(apiKeyValue)
+            hasher.combine(apiKeyIn)
+        case .oauth2:
+            oauth2.hashSemantic(into: &hasher)
+        }
+    }
 }
 
 public struct APIBodyConfig: Codable, Equatable, Hashable, Sendable {

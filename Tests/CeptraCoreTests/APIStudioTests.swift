@@ -2428,4 +2428,338 @@ final class APIStudioTests: XCTestCase {
         XCTAssertEqual(loadedHistory[0].requestID, okReq.id)
         XCTAssertEqual(loadedHistory[1].id, summary.id)
     }
+
+    func testOAuth2BrowserPKCELoopbackDiscoveryRefreshJWTAndCodecs() async throws {
+        // 1. PKCE S256 & State generation
+        let pkce = APIOAuth2Manager.generatePKCE()
+        XCTAssertGreaterThanOrEqual(pkce.codeVerifier.count, 43)
+        XCTAssertFalse(pkce.codeVerifier.contains("="))
+        XCTAssertFalse(pkce.codeChallenge.contains("="))
+        XCTAssertFalse(pkce.codeChallenge.contains("+"))
+        XCTAssertFalse(pkce.codeChallenge.contains("/"))
+        XCTAssertEqual(pkce.method, "S256")
+
+        // 2. Keycloak JWT decoding (header + payload + realm_access & resource_access roles)
+        let headerJSON = #"{"alg":"RS256","typ":"JWT","kid":"kc-key-1"}"#
+        let payloadJSON = #"{"sub":"user-123","preferred_username":"alice","email":"alice@acme.io","iss":"https://kc.acme.io/realms/demo","azp":"web-spa","exp":1893456000,"realm_access":{"roles":["admin","qa"]},"resource_access":{"orders-api":{"roles":["orders:write"]}}}"#
+        let fakeJWT = "\(APIOAuth2Manager.base64URLEncode(Data(headerJSON.utf8))).\(APIOAuth2Manager.base64URLEncode(Data(payloadJSON.utf8))).sig"
+        let jwt = try XCTUnwrap(APIJWTInspector.decode(fakeJWT))
+        XCTAssertEqual(jwt.algorithm, "RS256")
+        XCTAssertEqual(jwt.keyID, "kc-key-1")
+        XCTAssertEqual(jwt.preferredUsername, "alice")
+        XCTAssertEqual(jwt.email, "alice@acme.io")
+        XCTAssertEqual(jwt.displayPrincipal, "alice")
+        XCTAssertTrue(jwt.roles.contains("admin"))
+        XCTAssertTrue(jwt.roles.contains("orders-api:orders:write"))
+
+        // 3. Callback URL parsing (query code, fragment implicit token, state mismatch, provider error)
+        let codeCallback = try XCTUnwrap(URL(string: "http://127.0.0.1:49200/callback?code=abc123&state=xyz"))
+        let parsedCode = try APIOAuth2Manager.parseCallbackURL(codeCallback, expectedState: "xyz", grantType: .authorizationCodePKCE)
+        XCTAssertEqual(parsedCode, .authorizationCode(code: "abc123", state: "xyz"))
+
+        XCTAssertThrowsError(try APIOAuth2Manager.parseCallbackURL(codeCallback, expectedState: "wrong", grantType: .authorizationCodePKCE)) { err in
+            XCTAssertEqual(err as? APIOAuth2Error, .stateMismatch)
+        }
+
+        let fragCallback = try XCTUnwrap(URL(string: "https://myapp.dev/callback#access_token=imp-tok&expires_in=300&state=s1"))
+        let parsedImplicit = try APIOAuth2Manager.parseCallbackURL(fragCallback, expectedState: "s1", grantType: .implicit)
+        if case .implicitToken(let bundle) = parsedImplicit {
+            XCTAssertEqual(bundle.accessToken, "imp-tok")
+        } else {
+            XCTFail("Expected implicit token result")
+        }
+        XCTAssertTrue(APIOAuth2Manager.matchesRedirectURI(candidate: fragCallback, expectedRedirectURI: "https://myapp.dev/callback"))
+
+        // 4. Live localhost Mock Keycloak OIDC Server: Discovery + PKCE Loopback Server + Auto-Refresh + Client Credentials
+        let pythonExec = "/usr/bin/python3"
+        guard FileManager.default.isExecutableFile(atPath: pythonExec) else { return }
+
+        let mockKeycloakScript = #"""
+        import base64, hashlib, http.server, json, socketserver, urllib.parse
+
+        ISSUED = {}
+        VALID_TOKENS = set()
+
+        def make_jwt(username, token_id):
+            h = base64.urlsafe_b64encode(json.dumps({"alg": "HS256", "typ": "JWT"}).encode()).decode().rstrip("=")
+            p = base64.urlsafe_b64encode(json.dumps({
+                "sub": "u-" + username,
+                "preferred_username": username,
+                "jti": token_id,
+                "realm_access": {"roles": ["developer"]}
+            }).encode()).decode().rstrip("=")
+            return f"{h}.{p}.sig"
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *args): pass
+
+            def send_json(self, code, obj):
+                body = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                base = f"http://127.0.0.1:{self.server.server_address[1]}"
+                if parsed.path == "/realms/demo/.well-known/openid-configuration":
+                    self.send_json(200, {
+                        "issuer": f"{base}/realms/demo",
+                        "authorization_endpoint": f"{base}/realms/demo/protocol/openid-connect/auth",
+                        "token_endpoint": f"{base}/realms/demo/protocol/openid-connect/token",
+                        "end_session_endpoint": f"{base}/realms/demo/protocol/openid-connect/logout",
+                        "scopes_supported": ["openid", "profile", "email"],
+                        "code_challenge_methods_supported": ["S256"]
+                    })
+                    return
+                if parsed.path == "/realms/demo/protocol/openid-connect/auth":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    redirect_uri = qs.get("redirect_uri", [""])[0]
+                    state = qs.get("state", [""])[0]
+                    challenge = qs.get("code_challenge", [""])[0]
+                    code = "kc-code-777"
+                    ISSUED[code] = {"challenge": challenge, "redirect_uri": redirect_uri}
+                    sep = "&" if "?" in redirect_uri else "?"
+                    loc = f"{redirect_uri}{sep}code={code}&state={urllib.parse.quote(state)}"
+                    self.send_response(302)
+                    self.send_header("Location", loc)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if parsed.path == "/api/protected":
+                    auth = self.headers.get("Authorization", "")
+                    if auth.startswith("Bearer ") and auth[7:] in VALID_TOKENS:
+                        self.send_json(200, {"authorized": True, "token": auth[7:]})
+                    else:
+                        self.send_json(401, {"error": "unauthorized"})
+                    return
+                self.send_json(404, {"error": "not_found"})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8")
+                form = urllib.parse.parse_qs(raw)
+                grant = form.get("grant_type", [""])[0]
+
+                if grant == "authorization_code":
+                    code = form.get("code", [""])[0]
+                    verifier = form.get("code_verifier", [""])[0]
+                    rec = ISSUED.get(code)
+                    if not rec:
+                        self.send_json(400, {"error": "invalid_grant", "error_description": "Unknown code"})
+                        return
+                    expected = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("utf-8")).digest()).decode("utf-8").rstrip("=")
+                    if expected != rec["challenge"]:
+                        self.send_json(400, {"error": "invalid_grant", "error_description": "PKCE mismatch"})
+                        return
+                    tok = make_jwt("kc_alice", "tok-initial")
+                    VALID_TOKENS.add(tok)
+                    self.send_json(200, {
+                        "access_token": tok,
+                        "refresh_token": "kc-refresh-1",
+                        "id_token": make_jwt("kc_alice", "id-1"),
+                        "token_type": "Bearer",
+                        "expires_in": 300
+                    })
+                    return
+
+                if grant == "refresh_token":
+                    rt = form.get("refresh_token", [""])[0]
+                    if rt != "kc-refresh-1":
+                        self.send_json(400, {"error": "invalid_grant", "error_description": "Bad refresh token"})
+                        return
+                    tok = make_jwt("kc_alice", "tok-refreshed")
+                    VALID_TOKENS.add(tok)
+                    self.send_json(200, {
+                        "access_token": tok,
+                        "refresh_token": "kc-refresh-2",
+                        "token_type": "Bearer",
+                        "expires_in": 300
+                    })
+                    return
+
+                if grant == "client_credentials":
+                    cid = form.get("client_id", [""])[0]
+                    csec = form.get("client_secret", [""])[0]
+                    if cid == "svc-client" and csec == "svc-secret":
+                        tok = make_jwt("service-account", "tok-cc")
+                        VALID_TOKENS.add(tok)
+                        self.send_json(200, {"access_token": tok, "token_type": "Bearer", "expires_in": 300})
+                    else:
+                        self.send_json(401, {"error": "invalid_client"})
+                    return
+
+                self.send_json(400, {"error": "unsupported_grant_type"})
+
+        class ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        srv = ThreadedServer(("127.0.0.1", 0), Handler)
+        print(srv.server_address[1], flush=True)
+        srv.serve_forever()
+        """#
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: pythonExec)
+        proc.arguments = ["-u", "-c", mockKeycloakScript]
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = Pipe()
+        try proc.run()
+        defer { proc.terminate() }
+
+        var portBuf = Data()
+        while true {
+            let chunk = outPipe.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            portBuf.append(chunk)
+            if portBuf.contains(10) { break }
+        }
+        let kcPort = try XCTUnwrap(Int((String(data: portBuf, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)))
+        let kcBase = "http://127.0.0.1:\(kcPort)"
+
+        // 4a. OIDC Discovery
+        let discovered = try await APIOAuth2Manager.discoverOIDC(issuerURL: "\(kcBase)/realms/demo")
+        XCTAssertTrue(discovered.authorizationEndpoint.hasSuffix("/protocol/openid-connect/auth"))
+        XCTAssertTrue(discovered.tokenEndpoint.hasSuffix("/protocol/openid-connect/token"))
+        XCTAssertTrue(discovered.endSessionEndpoint?.hasSuffix("/protocol/openid-connect/logout") == true)
+
+        // 4b. Loopback Callback Server (auto port 0) + PKCE Browser Flow Simulation + Favicon Probe Resilience
+        let loopback = try await APIOAuth2LoopbackServer.start(forRedirectURI: "http://127.0.0.1:0/callback")
+        XCTAssertGreaterThan(loopback.boundPort, 0)
+
+        let oauthConfig = APIOAuth2Config(
+            grantType: .authorizationCodePKCE,
+            browserMode: .systemBrowserLoopback,
+            issuerURL: "\(kcBase)/realms/demo",
+            authorizationURL: discovered.authorizationEndpoint,
+            tokenURL: discovered.tokenEndpoint,
+            logoutURL: discovered.endSessionEndpoint ?? "",
+            clientID: "my-keycloak-spa",
+            redirectURI: loopback.effectiveRedirectURI,
+            scope: "openid profile email",
+            autoRefresh: true,
+            syncVariableName: "kc_access_token"
+        )
+        let state = APIOAuth2Manager.generateState()
+        let authURL = try APIOAuth2Manager.buildAuthorizationURL(
+            config: oauthConfig,
+            variables: [:],
+            pkce: pkce,
+            state: state,
+            overrideRedirectURI: loopback.effectiveRedirectURI
+        )
+
+        // Simulate browser: probe /favicon.ico on loopback first (must be ignored), then visit authURL (302 redirects to loopback)
+        let browserTask = Task {
+            let sess = URLSession(configuration: .ephemeral)
+            defer { sess.finishTasksAndInvalidate() }
+            if let favURL = URL(string: "http://127.0.0.1:\(loopback.boundPort)/favicon.ico") {
+                _ = try? await sess.data(from: favURL)
+            }
+            _ = try? await sess.data(from: authURL)
+        }
+        let capturedCallback = try await loopback.waitForCallback(timeoutSeconds: 10)
+        _ = await browserTask.value
+
+        let parsedCb = try APIOAuth2Manager.parseCallbackURL(capturedCallback, expectedState: state, grantType: .authorizationCodePKCE)
+        guard case .authorizationCode(let authCode, _) = parsedCb else {
+            return XCTFail("Expected authorizationCode callback")
+        }
+        let initialBundle = try await APIOAuth2Manager.exchangeAuthorizationCode(
+            config: oauthConfig,
+            variables: [:],
+            code: authCode,
+            redirectURI: loopback.effectiveRedirectURI,
+            pkceVerifier: pkce.codeVerifier
+        )
+        XCTAssertEqual(initialBundle.refreshToken, "kc-refresh-1")
+        XCTAssertEqual(initialBundle.inspectJWT()?.preferredUsername, "kc_alice")
+
+        // 4c. APIRequestRunner injects cached OAuth2 token AND silently refreshes when expired!
+        let memStore = InMemoryOAuth2TokenStore()
+        let envID = UUID()
+        memStore.save(initialBundle, forKey: oauthConfig.cacheKey(environmentID: envID))
+
+        let protectedReq = APIRequestItem(name: "Protected API", method: .get, url: "\(kcBase)/api/protected")
+        let oauthAuth = APIAuthConfig(kind: .oauth2, oauth2: oauthConfig)
+
+        let res1 = await APIRequestRunner.execute(
+            request: protectedReq,
+            effectiveAuth: oauthAuth,
+            variables: [:],
+            environmentID: envID,
+            oauth2TokenStore: memStore
+        )
+        XCTAssertEqual(res1.statusCode, 200)
+        XCTAssertTrue(res1.responseBody.contains(initialBundle.accessToken))
+
+        // Force expiry and verify automatic silent refresh_token rotation + syncVariableName update
+        var expiredBundle = initialBundle
+        expiredBundle.expiresAt = Date().addingTimeInterval(-30)
+        memStore.save(expiredBundle, forKey: oauthConfig.cacheKey(environmentID: envID))
+
+        let res2 = await APIRequestRunner.execute(
+            request: protectedReq,
+            effectiveAuth: oauthAuth,
+            variables: [:],
+            environmentID: envID,
+            oauth2TokenStore: memStore
+        )
+        XCTAssertEqual(res2.statusCode, 200)
+        let updatedCached = try XCTUnwrap(memStore.token(forKey: oauthConfig.cacheKey(environmentID: envID)))
+        XCTAssertEqual(updatedCached.refreshToken, "kc-refresh-2")
+        XCTAssertNotEqual(updatedCached.accessToken, initialBundle.accessToken)
+        XCTAssertTrue(res2.responseBody.contains(updatedCached.accessToken))
+        XCTAssertEqual(res2.environmentUpdates["kc_access_token"], updatedCached.accessToken)
+
+        // 4d. Client Credentials headless auto-fetch
+        let ccConfig = APIOAuth2Config(
+            grantType: .clientCredentials,
+            tokenURL: discovered.tokenEndpoint,
+            clientID: "svc-client",
+            clientSecret: "svc-secret"
+        )
+        let ccRes = await APIRequestRunner.execute(
+            request: protectedReq,
+            effectiveAuth: APIAuthConfig(kind: .oauth2, oauth2: ccConfig),
+            variables: [:],
+            environmentID: envID,
+            oauth2TokenStore: memStore
+        )
+        XCTAssertEqual(ccRes.statusCode, 200)
+
+        // 5. Postman v2.1 & Insomnia v4 OAuth2 export/import round-trip (without leaking clientSecret)
+        var secretOAuth = oauthConfig
+        secretOAuth.clientSecret = "super-secret"
+        let colWithOAuth = APICollection(
+            name: "Keycloak Collection",
+            auth: APIAuthConfig(kind: .oauth2, oauth2: secretOAuth),
+            requests: [protectedReq]
+        )
+        let pmData = try APIFormatCodec.exportPostmanCollectionV21(colWithOAuth)
+        let pmImported = try XCTUnwrap(APIFormatCodec.importData(pmData, fileName: "kc.postman.json").collections.first)
+        XCTAssertEqual(pmImported.auth.kind, .oauth2)
+        XCTAssertEqual(pmImported.auth.oauth2.grantType, .authorizationCodePKCE)
+        XCTAssertEqual(pmImported.auth.oauth2.clientID, "my-keycloak-spa")
+        XCTAssertEqual(pmImported.auth.oauth2.clientSecret, "") // secrets not exported
+
+        let insData = try APIFormatCodec.exportInsomniaV4(collection: colWithOAuth, environment: nil)
+        let insImported = try XCTUnwrap(APIFormatCodec.importData(insData, fileName: "kc.insomnia.json").collections.first)
+        let insReqAuth = try XCTUnwrap(insImported.requests.first?.auth)
+        XCTAssertEqual(insReqAuth.kind, .oauth2)
+        XCTAssertEqual(insReqAuth.oauth2.clientID, "my-keycloak-spa")
+
+        // 6. FileBackedOAuth2TokenStore persistence round-trip
+        let tmpTokensURL = FileManager.default.temporaryDirectory.appendingPathComponent("ceptra-oauth-test-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmpTokensURL) }
+        let fileStore1 = FileBackedOAuth2TokenStore(fileURL: tmpTokensURL)
+        fileStore1.save(updatedCached, forKey: "slot-1")
+        let fileStore2 = FileBackedOAuth2TokenStore(fileURL: tmpTokensURL)
+        XCTAssertEqual(fileStore2.token(forKey: "slot-1")?.accessToken, updatedCached.accessToken)
+    }
 }

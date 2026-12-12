@@ -264,6 +264,11 @@ final class AppState: ObservableObject {
     @Published var apiActiveLoadSnapshot: APILoadTestSnapshot? = nil
     @Published var apiLoadTestConfig: APILoadTestConfig = APILoadTestConfig()
     @Published var isAPILoadTestRunning: Bool = false
+    @Published var apiOAuth2TokenRevision: Int = 0
+    @Published var apiOAuth2InProgressConfigID: UUID? = nil
+    @Published var apiOAuth2StatusMessage: String? = nil
+    @Published var apiOAuth2LastError: String? = nil
+    @Published var apiOAuth2BrowserSession: APIOAuth2BrowserSessionRequest? = nil
     @Published var apiExecutionHistory: [APIExecutionResult] = []
     @Published var isAPIRunning: Bool = false
     @Published var apiRunOptions: APIRunOptions = APIRunOptions()
@@ -292,6 +297,8 @@ final class AppState: ObservableObject {
     var apiRequestExecutionTasks: [UUID: Task<Void, Never>] = [:]
     var apiLoadTestTask: Task<Void, Never>? = nil
     var apiActiveLoadRunToken: UUID? = nil
+    var apiOAuth2Task: Task<Void, Never>? = nil
+    var apiOAuth2FlowToken: UUID? = nil
     let mobileDeviceBridge: any MobileDeviceTransport = MobileCLIDeviceBridge()
     var mobileRefreshTask: Task<Void, Never>? = nil
     var mobileUSBMonitorTask: Task<Void, Never>? = nil

@@ -200,6 +200,17 @@ public enum APIVariableResolver {
         case .apiKey:
             templates.append(effectiveAuth.apiKeyName)
             templates.append(effectiveAuth.apiKeyValue)
+        case .oauth2:
+            let o = effectiveAuth.oauth2
+            templates.append(contentsOf: [
+                o.issuerURL, o.authorizationURL, o.tokenURL, o.logoutURL,
+                o.clientID, o.clientSecret, o.redirectURI, o.scope,
+                o.audience, o.username, o.password, o.headerPrefix, o.queryParamName
+            ])
+            for extra in o.extraAuthParams where extra.isEnabled {
+                templates.append(extra.key)
+                templates.append(extra.value)
+            }
         case .inherit, .none:
             break
         }

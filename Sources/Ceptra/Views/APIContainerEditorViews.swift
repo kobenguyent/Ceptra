@@ -5,8 +5,10 @@ import SwiftUI
 // MARK: - Reusable Auth Editor (Collection, Folder, and Request)
 
 struct APIAuthConfigEditorView: View {
+    @EnvironmentObject var appState: AppState
     let auth: APIAuthConfig
     let allowInherit: Bool
+    var collectionID: UUID? = nil
     var inheritedAuth: APIAuthConfig? = nil
     var inheritedSourceName: String? = nil
     var scopeHint: String? = nil
@@ -49,18 +51,60 @@ struct APIAuthConfigEditorView: View {
 
                 switch auth.kind {
                 case .inherit where allowInherit:
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.turn.down.right")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(CeptraTheme.cyan)
-                        if let inheritedAuth, let inheritedSourceName {
-                            Text("Inheriting **\(inheritedAuth.kind.displayName)** from \(inheritedSourceName).")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(CeptraTheme.textSecondary)
-                        } else {
-                            Text("Inherits authentication from its parent folder or collection.")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(CeptraTheme.textMuted)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.turn.down.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(CeptraTheme.cyan)
+                            if let inheritedAuth, let inheritedSourceName {
+                                Text("Inheriting **\(inheritedAuth.kind.displayName)** from \(inheritedSourceName).")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(CeptraTheme.textSecondary)
+                            } else {
+                                Text("Inherits authentication from its parent folder or collection.")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(CeptraTheme.textMuted)
+                            }
+                            Spacer()
+                        }
+
+                        if let inheritedAuth, inheritedAuth.kind == .oauth2 {
+                            let bundle = appState.oauth2TokenBundle(for: inheritedAuth.oauth2, collectionID: collectionID)
+                            let isExpired = bundle?.isExpired(skewSeconds: 0) ?? false
+                            let isRunning = appState.apiOAuth2InProgressConfigID == inheritedAuth.oauth2.configID
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(isRunning ? CeptraTheme.cyan : (bundle == nil ? CeptraTheme.textMuted : (isExpired ? CeptraTheme.failure : CeptraTheme.success)))
+                                    .frame(width: 6.5, height: 6.5)
+                                Text(isRunning ? "Authenticating…" : (bundle == nil ? "No cached OAuth 2.0 token yet" : (isExpired ? "OAuth 2.0 token expired" : "OAuth 2.0 token active")))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(CeptraTheme.textPrimary)
+                                if let user = bundle?.inspectJWT(for: inheritedAuth.oauth2.tokenField)?.displayPrincipal {
+                                    Text("(\(user))")
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .foregroundStyle(CeptraTheme.textSecondary)
+                                }
+                                Spacer()
+                                if isRunning {
+                                    Button("Cancel") { appState.cancelOAuth2Flow() }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                } else {
+                                    if let b = bundle, b.hasRefreshToken {
+                                        Button("Refresh") {
+                                            appState.refreshOAuth2Token(config: inheritedAuth.oauth2, collectionID: collectionID)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    }
+                                    Button(bundle == nil ? "Sign In" : "Re-authenticate") {
+                                        appState.startOAuth2TokenFlow(config: inheritedAuth.oauth2, collectionID: collectionID)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(CeptraTheme.cyan)
+                                    .controlSize(.small)
+                                }
+                            }
                         }
                     }
                     .padding(.horizontal, 10)
@@ -116,6 +160,16 @@ struct APIAuthConfigEditorView: View {
                         .pickerStyle(.segmented)
                         .labelsHidden()
                         .frame(width: 220)
+                    }
+
+                case .oauth2:
+                    APIOAuth2ConfigEditorView(
+                        config: auth.oauth2,
+                        collectionID: collectionID
+                    ) { updatedOAuth in
+                        var copy = auth
+                        copy.oauth2 = updatedOAuth
+                        onChange(copy)
                     }
                 }
             }
@@ -1105,6 +1159,7 @@ struct APICollectionEditorView: View {
                 APIAuthConfigEditorView(
                     auth: collection.auth,
                     allowInherit: false,
+                    collectionID: collection.id,
                     scopeHint: "Default authentication for \"\(collection.name)\". Every folder and request set to Inherit from Parent automatically uses this auth."
                 ) { updatedAuth in
                     var copy = collection
@@ -1784,6 +1839,7 @@ struct APIFolderEditorView: View {
                 APIAuthConfigEditorView(
                     auth: folder.auth,
                     allowInherit: true,
+                    collectionID: collection.id,
                     inheritedAuth: inheritedAuth,
                     inheritedSourceName: inheritedAuthSource,
                     scopeHint: "Configure auth for \"\(folder.name)\". Child subfolders and requests set to Inherit will use this setting."

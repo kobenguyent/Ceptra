@@ -357,6 +357,38 @@ public enum APIFormatCodec {
                 apiKeyValue: m["value"] ?? "",
                 apiKeyIn: loc
             )
+        case "oauth2":
+            let m = extractKVMap(dict["oauth2"])
+            let grantRaw = (m["grant_type"] ?? "").lowercased()
+            let grant: APIOAuth2GrantType = {
+                switch grantRaw {
+                case "authorization_code_with_pkce": return .authorizationCodePKCE
+                case "authorization_code": return .authorizationCode
+                case "client_credentials": return .clientCredentials
+                case "implicit": return .implicit
+                case "password_credentials", "password": return .password
+                default: return .authorizationCodePKCE
+                }
+            }()
+            let addTo: APIKeyLocation = (m["addTokenTo"]?.lowercased() == "queryparams") ? .query : .header
+            let clientAuth: APIOAuth2ClientAuthMethod = (m["client_authentication"]?.lowercased() == "header") ? .basicHeader : .body
+            let oauth = APIOAuth2Config(
+                grantType: grant,
+                authorizationURL: m["authUrl"] ?? "",
+                tokenURL: m["accessTokenUrl"] ?? "",
+                clientID: m["clientId"] ?? "",
+                clientSecret: m["clientSecret"] ?? "",
+                redirectURI: nonEmpty(m["redirect_uri"]) ?? APIOAuth2Config.defaultRedirectURI,
+                scope: m["scope"] ?? "openid profile email",
+                audience: m["audience"] ?? "",
+                state: m["state"] ?? "",
+                username: m["username"] ?? "",
+                password: m["password"] ?? "",
+                clientAuthMethod: clientAuth,
+                headerPrefix: nonEmpty(m["headerPrefix"]) ?? "Bearer",
+                addTokenTo: addTo
+            )
+            return APIAuthConfig(kind: .oauth2, oauth2: oauth)
         default:
             return APIAuthConfig(kind: defaultKind)
         }
@@ -689,6 +721,34 @@ public enum APIFormatCodec {
                 apiKeyValue: APIVariableResolver.normalizeInsomniaTemplates((dict["value"] as? String) ?? ""),
                 apiKeyIn: addTo
             )
+        case "oauth2":
+            let grantRaw = ((dict["grantType"] as? String) ?? "").lowercased()
+            let usePKCE = (dict["usePkce"] as? Bool) ?? true
+            let grant: APIOAuth2GrantType = {
+                switch grantRaw {
+                case "authorization_code": return usePKCE ? .authorizationCodePKCE : .authorizationCode
+                case "client_credentials": return .clientCredentials
+                case "implicit": return .implicit
+                case "password": return .password
+                default: return .authorizationCodePKCE
+                }
+            }()
+            let oauth = APIOAuth2Config(
+                grantType: grant,
+                authorizationURL: APIVariableResolver.normalizeInsomniaTemplates((dict["authorizationUrl"] as? String) ?? ""),
+                tokenURL: APIVariableResolver.normalizeInsomniaTemplates((dict["accessTokenUrl"] as? String) ?? ""),
+                clientID: APIVariableResolver.normalizeInsomniaTemplates((dict["clientId"] as? String) ?? ""),
+                clientSecret: APIVariableResolver.normalizeInsomniaTemplates((dict["clientSecret"] as? String) ?? ""),
+                redirectURI: nonEmpty(APIVariableResolver.normalizeInsomniaTemplates((dict["redirectUrl"] as? String) ?? "")) ?? APIOAuth2Config.defaultRedirectURI,
+                scope: APIVariableResolver.normalizeInsomniaTemplates((dict["scope"] as? String) ?? "openid profile email"),
+                audience: APIVariableResolver.normalizeInsomniaTemplates((dict["audience"] as? String) ?? ""),
+                state: (dict["state"] as? String) ?? "",
+                username: APIVariableResolver.normalizeInsomniaTemplates((dict["username"] as? String) ?? ""),
+                password: APIVariableResolver.normalizeInsomniaTemplates((dict["password"] as? String) ?? ""),
+                clientAuthMethod: (dict["credentialsInBody"] as? Bool) == false ? .basicHeader : .body,
+                headerPrefix: nonEmpty((dict["tokenPrefix"] as? String) ?? "") ?? "Bearer"
+            )
+            return APIAuthConfig(kind: .oauth2, oauth2: oauth)
         case "none":
             return .none
         default:
@@ -1230,6 +1290,32 @@ public enum APIFormatCodec {
                     ["key": "value", "value": auth.apiKeyValue, "type": "string"],
                     ["key": "in", "value": auth.apiKeyIn.rawValue, "type": "string"]
                 ]]
+            case .oauth2:
+                let o = auth.oauth2
+                let pmGrant: String = {
+                    switch o.grantType {
+                    case .authorizationCodePKCE: return "authorization_code_with_pkce"
+                    case .authorizationCode: return "authorization_code"
+                    case .clientCredentials: return "client_credentials"
+                    case .implicit: return "implicit"
+                    case .password: return "password_credentials"
+                    }
+                }()
+                var items: [[String: Any]] = [
+                    ["key": "grant_type", "value": pmGrant, "type": "string"],
+                    ["key": "authUrl", "value": o.authorizationURL, "type": "string"],
+                    ["key": "accessTokenUrl", "value": o.tokenURL, "type": "string"],
+                    ["key": "clientId", "value": o.clientID, "type": "string"],
+                    ["key": "redirect_uri", "value": o.redirectURI, "type": "string"],
+                    ["key": "scope", "value": o.scope, "type": "string"],
+                    ["key": "headerPrefix", "value": o.headerPrefix, "type": "string"],
+                    ["key": "addTokenTo", "value": o.addTokenTo == .query ? "queryParams" : "header", "type": "string"],
+                    ["key": "client_authentication", "value": o.clientAuthMethod == .basicHeader ? "header" : "body", "type": "string"]
+                ]
+                if !o.audience.isEmpty {
+                    items.append(["key": "audience", "value": o.audience, "type": "string"])
+                }
+                return ["type": "oauth2", "oauth2": items]
             }
         }
 
@@ -1483,6 +1569,21 @@ public enum APIFormatCodec {
                 return ["type": "basic", "username": auth.basicUsername, "password": auth.basicPassword]
             case .apiKey:
                 return ["type": "apikey", "key": auth.apiKeyName, "value": auth.apiKeyValue, "addTo": auth.apiKeyIn == .query ? "queryParams" : "header"]
+            case .oauth2:
+                let o = auth.oauth2
+                return [
+                    "type": "oauth2",
+                    "grantType": o.grantType == .authorizationCodePKCE ? "authorization_code" : o.grantType.rawValue,
+                    "usePkce": o.grantType.usesPKCE,
+                    "authorizationUrl": o.authorizationURL,
+                    "accessTokenUrl": o.tokenURL,
+                    "clientId": o.clientID,
+                    "redirectUrl": o.redirectURI,
+                    "scope": o.scope,
+                    "audience": o.audience,
+                    "tokenPrefix": o.headerPrefix,
+                    "credentialsInBody": o.clientAuthMethod == .body
+                ]
             default:
                 return [:]
             }

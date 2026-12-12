@@ -101,6 +101,10 @@ struct APIStudioView: View {
                 APILoadTestSheet(initialTarget: loadTestSheetInitialTarget)
                     .environmentObject(appState)
             }
+            .sheet(item: $appState.apiOAuth2BrowserSession) { session in
+                APIOAuth2BrowserSheet(session: session)
+                    .environmentObject(appState)
+            }
             .sheet(item: $appState.pendingAPIImportPlan) { plan in
                 APIImportDuplicateResolutionSheet(plan: plan)
                     .environmentObject(appState)
@@ -1765,6 +1769,7 @@ struct APIStudioView: View {
             APIAuthConfigEditorView(
                 auth: request.auth,
                 allowInherit: true,
+                collectionID: collection.id,
                 inheritedAuth: inherited?.auth,
                 inheritedSourceName: inherited?.sourceName
             ) { updatedAuth in

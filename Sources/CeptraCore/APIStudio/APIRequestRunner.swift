@@ -49,6 +49,8 @@ public enum APIRequestRunner {
         variables: [String: String],
         collectionVariables: [String: String]? = nil,
         environmentVariables: [String: String]? = nil,
+        environmentID: UUID? = nil,
+        oauth2TokenStore: any APIOAuth2TokenStore = APIOAuth2TokenStoreShared.default,
         collectionName: String? = nil,
         folderPath: String = "",
         inheritedHeaders: [APIKeyValueItem] = [],
@@ -257,13 +259,42 @@ public enum APIRequestRunner {
                 )
             }
 
-        // Apply API key in query if configured
+        // Resolve OAuth 2.0 token (with silent auto-refresh if near expiry or headless fetch for Client Credentials / Password)
+        var resolvedOAuth2Token: String? = nil
+        if effectiveAuth.kind == .oauth2 {
+            let oauthRes = await APIOAuth2Manager.resolveValidToken(
+                config: effectiveAuth.oauth2,
+                variables: activeVars,
+                environmentID: environmentID,
+                tokenStore: oauth2TokenStore
+            )
+            resolvedOAuth2Token = oauthRes.token
+            if let warn = oauthRes.warning {
+                preScriptLogs.append(APIScriptLogEntry(level: .warn, source: "OAuth 2.0", message: warn))
+            }
+            if let freshBundle = oauthRes.refreshedBundle {
+                let syncVar = effectiveAuth.oauth2.syncVariableName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !syncVar.isEmpty {
+                    let tok = freshBundle.effectiveToken(for: effectiveAuth.oauth2.tokenField)
+                    envVars[syncVar] = tok
+                    accumulatedEnvUpdates[syncVar] = tok
+                    accumulatedEnvUnsets.remove(syncVar)
+                    activeVars = currentMergedVariables()
+                }
+            }
+        }
+
+        // Apply API key or OAuth 2.0 token in query if configured
         if effectiveAuth.kind == .apiKey && effectiveAuth.apiKeyIn == .query {
             let k = APIVariableResolver.resolve(effectiveAuth.apiKeyName, variables: activeVars).trimmingCharacters(in: .whitespaces)
             let v = APIVariableResolver.resolve(effectiveAuth.apiKeyValue, variables: activeVars)
             if !k.isEmpty {
                 resolvedParams.append(APIKeyValueItem(key: k, value: v))
             }
+        } else if effectiveAuth.kind == .oauth2 && effectiveAuth.oauth2.addTokenTo == .query,
+                  let tok = resolvedOAuth2Token, !tok.isEmpty {
+            let paramName = APIVariableResolver.resolve(effectiveAuth.oauth2.queryParamName, variables: activeVars).trimmingCharacters(in: .whitespaces)
+            resolvedParams.append(APIKeyValueItem(key: paramName.isEmpty ? "access_token" : paramName, value: tok))
         }
 
         let resolvedURLString = buildFinalURLString(base: resolvedBase, queryParams: resolvedParams)
@@ -328,6 +359,12 @@ public enum APIRequestRunner {
             let val = APIVariableResolver.resolve(effectiveAuth.apiKeyValue, variables: activeVars)
             if !name.isEmpty && !headers.keys.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
                 headers[name] = val
+            }
+        case .oauth2 where effectiveAuth.oauth2.addTokenTo == .header:
+            if let tok = resolvedOAuth2Token, !tok.isEmpty,
+               !headers.keys.contains(where: { $0.lowercased() == "authorization" }) {
+                let prefix = APIVariableResolver.resolve(effectiveAuth.oauth2.headerPrefix, variables: activeVars).trimmingCharacters(in: .whitespaces)
+                headers["Authorization"] = prefix.isEmpty ? tok : "\(prefix) \(tok)"
             }
         default:
             break
@@ -709,6 +746,7 @@ public enum APIRequestRunner {
                 variables: mergedNow,
                 collectionVariables: colVars,
                 environmentVariables: envVars,
+                environmentID: environment?.id,
                 collectionName: collection.name,
                 folderPath: entry.folderPath,
                 inheritedHeaders: ancestorHeaders,

@@ -1073,6 +1073,7 @@ extension AppState {
                 variables: mergedVars,
                 collectionVariables: colVars,
                 environmentVariables: envVars,
+                environmentID: envID,
                 collectionName: currentCol.name,
                 folderPath: folderPath,
                 inheritedHeaders: ancestorHeaders,
@@ -1086,6 +1087,9 @@ extension AppState {
             self.apiRequestExecutionTasks.removeValue(forKey: reqID)
             self.apiRunningRequestIDs.remove(reqID)
             self.syncAPIRunningState()
+            if auth.kind == .oauth2 {
+                self.apiOAuth2TokenRevision &+= 1
+            }
             self.apiResultsByRequestID[reqID] = result
             if self.apiSelectedRequestID == reqID {
                 self.apiLastResult = result
@@ -1559,6 +1563,359 @@ extension AppState {
             } catch {
                 showBanner("Failed to export k6 script: \(error.localizedDescription)", isError: true)
             }
+        }
+    }
+
+    // MARK: - OAuth 2.0 / OIDC Browser Authentication Flow
+
+    func oauth2ResolvedContext(forCollectionID collectionID: UUID?) -> (collection: APICollection?, environmentID: UUID?, variables: [String: String]) {
+        let col: APICollection? = {
+            if let cid = collectionID, let found = apiCollections.first(where: { $0.id == cid }) {
+                return found
+            }
+            return selectedAPICollection
+        }()
+        let env: APIEnvironment? = col.map { effectiveAPIEnvironment(for: $0).environment } ?? activeAPIEffectiveEnvironment.environment
+        let merged = APIVariableResolver.mergedVariables(collection: col, environment: env)
+        return (col, env?.id, merged)
+    }
+
+    func oauth2TokenBundle(for config: APIOAuth2Config, collectionID: UUID?) -> APIOAuth2TokenBundle? {
+        _ = apiOAuth2TokenRevision
+        let ctx = oauth2ResolvedContext(forCollectionID: collectionID)
+        let key = config.cacheKey(environmentID: ctx.environmentID)
+        return APIOAuth2TokenStoreShared.default.token(forKey: key)
+    }
+
+    func cancelOAuth2Flow() {
+        apiOAuth2Task?.cancel()
+        apiOAuth2Task = nil
+        apiOAuth2FlowToken = nil
+        apiOAuth2InProgressConfigID = nil
+        apiOAuth2StatusMessage = nil
+        apiOAuth2BrowserSession = nil
+    }
+
+    func startOAuth2TokenFlow(
+        config: APIOAuth2Config,
+        collectionID: UUID?,
+        forcePromptLogin: Bool = false
+    ) {
+        cancelOAuth2Flow()
+        apiOAuth2LastError = nil
+
+        let ctx = oauth2ResolvedContext(forCollectionID: collectionID)
+        let envID = ctx.environmentID
+        let vars = ctx.variables
+        let cacheKey = config.cacheKey(environmentID: envID)
+        let flowToken = UUID()
+        apiOAuth2FlowToken = flowToken
+        apiOAuth2InProgressConfigID = config.configID
+
+        // Non-browser grants: Client Credentials & Password (ROPC)
+        if !config.grantType.usesBrowser {
+            apiOAuth2StatusMessage = "Requesting token from \(config.grantType.displayName) endpoint…"
+            final class WeakBox: @unchecked Sendable {
+                weak var value: AppState?
+                init(_ v: AppState?) { self.value = v }
+            }
+            let box = WeakBox(self)
+            apiOAuth2Task = Task {
+                do {
+                    let bundle: APIOAuth2TokenBundle
+                    if config.grantType == .clientCredentials {
+                        bundle = try await APIOAuth2Manager.fetchClientCredentialsToken(config: config, variables: vars)
+                    } else {
+                        bundle = try await APIOAuth2Manager.fetchPasswordToken(config: config, variables: vars)
+                    }
+                    await MainActor.run {
+                        guard let strongSelf = box.value, strongSelf.apiOAuth2FlowToken == flowToken else { return }
+                        strongSelf.storeOAuth2Token(bundle, config: config, cacheKey: cacheKey, collectionID: collectionID, label: "Obtained OAuth 2.0 token")
+                    }
+                } catch {
+                    await MainActor.run {
+                        guard let strongSelf = box.value, strongSelf.apiOAuth2FlowToken == flowToken else { return }
+                        strongSelf.finishOAuth2WithError(error)
+                    }
+                }
+            }
+            return
+        }
+
+        // Browser-based grants (Auth Code + PKCE, Auth Code, Implicit)
+        let pkce: APIOAuth2PKCE? = config.grantType.usesPKCE ? APIOAuth2Manager.generatePKCE() : nil
+        let configuredState = APIVariableResolver.resolve(config.state, variables: vars).trimmingCharacters(in: .whitespacesAndNewlines)
+        let state = configuredState.isEmpty ? APIOAuth2Manager.generateState() : configuredState
+        let resolvedRedirect = APIVariableResolver.resolve(config.redirectURI, variables: vars).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Mode B: Embedded In-App WebView sheet (supports any redirect URI, including remote hosts)
+        if config.browserMode == .inAppWebView {
+            do {
+                let authURL = try APIOAuth2Manager.buildAuthorizationURL(
+                    config: config,
+                    variables: vars,
+                    pkce: pkce,
+                    state: state,
+                    overrideRedirectURI: resolvedRedirect,
+                    forcePromptLogin: forcePromptLogin
+                )
+                apiOAuth2StatusMessage = "Complete sign-in in the embedded browser…"
+                apiOAuth2BrowserSession = APIOAuth2BrowserSessionRequest(
+                    config: config,
+                    collectionID: collectionID,
+                    environmentID: envID,
+                    variables: vars,
+                    authorizationURL: authURL,
+                    expectedRedirectURI: resolvedRedirect,
+                    expectedState: state,
+                    pkceVerifier: pkce?.codeVerifier,
+                    ephemeralSession: forcePromptLogin
+                )
+            } catch {
+                finishOAuth2WithError(error)
+            }
+            return
+        }
+
+        // Mode A: System Browser + Ephemeral Loopback HTTP Callback Server
+        apiOAuth2StatusMessage = "Starting local callback listener & opening browser…"
+        final class WeakBox: @unchecked Sendable {
+            weak var value: AppState?
+            init(_ v: AppState?) { self.value = v }
+        }
+        let box = WeakBox(self)
+
+        apiOAuth2Task = Task {
+            do {
+                let server = try await APIOAuth2LoopbackServer.start(forRedirectURI: resolvedRedirect)
+                let effectiveRedirect = server.effectiveRedirectURI
+                let authURL = try APIOAuth2Manager.buildAuthorizationURL(
+                    config: config,
+                    variables: vars,
+                    pkce: pkce,
+                    state: state,
+                    overrideRedirectURI: effectiveRedirect,
+                    forcePromptLogin: forcePromptLogin
+                )
+
+                await MainActor.run {
+                    guard let strongSelf = box.value, strongSelf.apiOAuth2FlowToken == flowToken else { return }
+                    strongSelf.apiOAuth2StatusMessage = "Waiting for browser login on \(effectiveRedirect)…"
+                    NSWorkspace.shared.open(authURL)
+                }
+
+                let callbackURL = try await server.waitForCallback(timeoutSeconds: 300)
+                let parsed = try APIOAuth2Manager.parseCallbackURL(
+                    callbackURL,
+                    expectedState: state,
+                    grantType: config.grantType,
+                    tokenURL: APIVariableResolver.resolve(config.tokenURL, variables: vars),
+                    clientID: APIVariableResolver.resolve(config.clientID, variables: vars)
+                )
+
+                let bundle: APIOAuth2TokenBundle
+                switch parsed {
+                case .implicitToken(let implicitBundle):
+                    bundle = implicitBundle
+                case .authorizationCode(let code, _):
+                    await MainActor.run {
+                        guard let strongSelf = box.value, strongSelf.apiOAuth2FlowToken == flowToken else { return }
+                        strongSelf.apiOAuth2StatusMessage = "Exchanging authorization code for access token…"
+                    }
+                    bundle = try await APIOAuth2Manager.exchangeAuthorizationCode(
+                        config: config,
+                        variables: vars,
+                        code: code,
+                        redirectURI: effectiveRedirect,
+                        pkceVerifier: pkce?.codeVerifier
+                    )
+                }
+
+                await MainActor.run {
+                    guard let strongSelf = box.value, strongSelf.apiOAuth2FlowToken == flowToken else { return }
+                    NSApp.activate(ignoringOtherApps: true)
+                    strongSelf.storeOAuth2Token(bundle, config: config, cacheKey: cacheKey, collectionID: collectionID, label: "Signed in via browser")
+                }
+            } catch {
+                await MainActor.run {
+                    guard let strongSelf = box.value, strongSelf.apiOAuth2FlowToken == flowToken else { return }
+                    if case APIOAuth2Error.cancelled = error {
+                        strongSelf.cancelOAuth2Flow()
+                    } else {
+                        NSApp.activate(ignoringOtherApps: true)
+                        strongSelf.finishOAuth2WithError(error)
+                    }
+                }
+            }
+        }
+    }
+
+    func completeInAppOAuth2Callback(session: APIOAuth2BrowserSessionRequest, callbackURL: URL) {
+        apiOAuth2BrowserSession = nil
+        let flowToken = apiOAuth2FlowToken ?? UUID()
+        apiOAuth2FlowToken = flowToken
+        apiOAuth2InProgressConfigID = session.config.configID
+        apiOAuth2StatusMessage = "Exchanging authorization code for access token…"
+
+        let cacheKey = session.config.cacheKey(environmentID: session.environmentID)
+        final class WeakBox: @unchecked Sendable {
+            weak var value: AppState?
+            init(_ v: AppState?) { self.value = v }
+        }
+        let box = WeakBox(self)
+
+        apiOAuth2Task = Task {
+            do {
+                let parsed = try APIOAuth2Manager.parseCallbackURL(
+                    callbackURL,
+                    expectedState: session.expectedState,
+                    grantType: session.config.grantType,
+                    tokenURL: APIVariableResolver.resolve(session.config.tokenURL, variables: session.variables),
+                    clientID: APIVariableResolver.resolve(session.config.clientID, variables: session.variables)
+                )
+                let bundle: APIOAuth2TokenBundle
+                switch parsed {
+                case .implicitToken(let implicitBundle):
+                    bundle = implicitBundle
+                case .authorizationCode(let code, _):
+                    bundle = try await APIOAuth2Manager.exchangeAuthorizationCode(
+                        config: session.config,
+                        variables: session.variables,
+                        code: code,
+                        redirectURI: session.expectedRedirectURI,
+                        pkceVerifier: session.pkceVerifier
+                    )
+                }
+                await MainActor.run {
+                    guard let strongSelf = box.value, strongSelf.apiOAuth2FlowToken == flowToken else { return }
+                    strongSelf.storeOAuth2Token(bundle, config: session.config, cacheKey: cacheKey, collectionID: session.collectionID, label: "Signed in via in-app browser")
+                }
+            } catch {
+                await MainActor.run {
+                    guard let strongSelf = box.value, strongSelf.apiOAuth2FlowToken == flowToken else { return }
+                    strongSelf.finishOAuth2WithError(error)
+                }
+            }
+        }
+    }
+
+    func refreshOAuth2Token(config: APIOAuth2Config, collectionID: UUID?) {
+        let ctx = oauth2ResolvedContext(forCollectionID: collectionID)
+        let cacheKey = config.cacheKey(environmentID: ctx.environmentID)
+        guard let existing = APIOAuth2TokenStoreShared.default.token(forKey: cacheKey) else {
+            showBanner("No cached token to refresh. Click \"Get New Token\".", isError: true)
+            return
+        }
+
+        cancelOAuth2Flow()
+        apiOAuth2LastError = nil
+        let flowToken = UUID()
+        apiOAuth2FlowToken = flowToken
+        apiOAuth2InProgressConfigID = config.configID
+        apiOAuth2StatusMessage = "Refreshing access token…"
+
+        final class WeakBox: @unchecked Sendable {
+            weak var value: AppState?
+            init(_ v: AppState?) { self.value = v }
+        }
+        let box = WeakBox(self)
+
+        apiOAuth2Task = Task {
+            do {
+                let refreshed = try await APIOAuth2Manager.refreshToken(
+                    config: config,
+                    variables: ctx.variables,
+                    existingBundle: existing
+                )
+                await MainActor.run {
+                    guard let strongSelf = box.value, strongSelf.apiOAuth2FlowToken == flowToken else { return }
+                    strongSelf.storeOAuth2Token(refreshed, config: config, cacheKey: cacheKey, collectionID: collectionID, label: "Refreshed OAuth 2.0 token")
+                }
+            } catch {
+                await MainActor.run {
+                    guard let strongSelf = box.value, strongSelf.apiOAuth2FlowToken == flowToken else { return }
+                    strongSelf.finishOAuth2WithError(error)
+                }
+            }
+        }
+    }
+
+    func clearOAuth2Token(config: APIOAuth2Config, collectionID: UUID?) {
+        let ctx = oauth2ResolvedContext(forCollectionID: collectionID)
+        let cacheKey = config.cacheKey(environmentID: ctx.environmentID)
+        APIOAuth2TokenStoreShared.default.remove(forKey: cacheKey)
+        apiOAuth2TokenRevision &+= 1
+        apiOAuth2LastError = nil
+        showBanner("Cleared cached OAuth 2.0 token")
+    }
+
+    func logoutOAuth2Session(config: APIOAuth2Config, collectionID: UUID?) {
+        let ctx = oauth2ResolvedContext(forCollectionID: collectionID)
+        let cacheKey = config.cacheKey(environmentID: ctx.environmentID)
+        let existing = APIOAuth2TokenStoreShared.default.token(forKey: cacheKey)
+        if let logoutURL = APIOAuth2Manager.buildLogoutURL(config: config, variables: ctx.variables, tokenBundle: existing) {
+            NSWorkspace.shared.open(logoutURL)
+        }
+        APIOAuth2TokenStoreShared.default.remove(forKey: cacheKey)
+        apiOAuth2TokenRevision &+= 1
+        showBanner("Cleared token and opened IdP logout endpoint")
+    }
+
+    private func storeOAuth2Token(
+        _ bundle: APIOAuth2TokenBundle,
+        config: APIOAuth2Config,
+        cacheKey: String,
+        collectionID: UUID?,
+        label: String
+    ) {
+        APIOAuth2TokenStoreShared.default.save(bundle, forKey: cacheKey)
+        apiOAuth2TokenRevision &+= 1
+        apiOAuth2InProgressConfigID = nil
+        apiOAuth2StatusMessage = nil
+        apiOAuth2LastError = nil
+        apiOAuth2Task = nil
+        apiOAuth2FlowToken = nil
+        syncOAuth2VariableIfConfigured(config: config, bundle: bundle, collectionID: collectionID)
+
+        let principal = bundle.inspectJWT(for: config.tokenField)?.displayPrincipal
+        let principalNote = principal.map { " (\($0))" } ?? ""
+        showBanner("\(label)\(principalNote) — ready for requests")
+    }
+
+    private func finishOAuth2WithError(_ error: Error) {
+        apiOAuth2InProgressConfigID = nil
+        apiOAuth2StatusMessage = nil
+        apiOAuth2Task = nil
+        apiOAuth2FlowToken = nil
+        apiOAuth2BrowserSession = nil
+        apiOAuth2LastError = error.localizedDescription
+        showBanner("OAuth 2.0 failed: \(error.localizedDescription)", isError: true)
+    }
+
+    private func syncOAuth2VariableIfConfigured(
+        config: APIOAuth2Config,
+        bundle: APIOAuth2TokenBundle,
+        collectionID: UUID?
+    ) {
+        let varName = config.syncVariableName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !varName.isEmpty else { return }
+        let tokenValue = bundle.effectiveToken(for: config.tokenField)
+        let ctx = oauth2ResolvedContext(forCollectionID: collectionID)
+
+        if let envID = ctx.environmentID, let envIdx = apiEnvironments.firstIndex(where: { $0.id == envID }) {
+            if let vIdx = apiEnvironments[envIdx].variables.firstIndex(where: { $0.key.trimmingCharacters(in: .whitespaces) == varName }) {
+                apiEnvironments[envIdx].variables[vIdx].currentValue = tokenValue
+                apiEnvironments[envIdx].variables[vIdx].isEnabled = true
+                apiEnvironments[envIdx].variables[vIdx].isSecret = true
+            } else {
+                apiEnvironments[envIdx].variables.append(
+                    APIEnvironmentVariable(key: varName, initialValue: "", currentValue: tokenValue, isEnabled: true, isSecret: true)
+                )
+            }
+            saveAPIStudio()
+        } else if let colID = ctx.collection?.id, let colIdx = apiCollections.firstIndex(where: { $0.id == colID }) {
+            apiCollections[colIdx].setVariable(key: varName, value: tokenValue)
+            saveAPIStudio()
         }
     }
 }

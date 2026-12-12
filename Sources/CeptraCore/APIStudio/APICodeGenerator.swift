@@ -154,6 +154,21 @@ public enum APICodeGenerator {
             } else if idxByLower[k.lowercased()] == nil {
                 headers.append((k, v))
             }
+        case .oauth2:
+            let o = effectiveAuth.oauth2
+            let cachedToken = APIOAuth2TokenStoreShared.default
+                .allTokens()
+                .first(where: { $0.key.hasPrefix("\(o.configID.uuidString)::") })?
+                .value
+                .effectiveToken(for: o.tokenField)
+            let tokenValue = (cachedToken?.isEmpty == false) ? cachedToken! : "<OAUTH2_ACCESS_TOKEN>"
+            if o.addTokenTo == .query {
+                let name = o.queryParamName.trimmingCharacters(in: .whitespaces)
+                params.append(APIKeyValueItem(key: name.isEmpty ? "access_token" : name, value: tokenValue))
+            } else if idxByLower["authorization"] == nil {
+                let prefix = APIVariableResolver.resolve(o.headerPrefix, variables: variables).trimmingCharacters(in: .whitespaces)
+                headers.append(("Authorization", prefix.isEmpty ? tokenValue : "\(prefix) \(tokenValue)"))
+            }
         default:
             break
         }

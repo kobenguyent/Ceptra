@@ -25,6 +25,7 @@ public enum APILoadTestEngine {
         let preScripts: [APIScriptUnit]
         let postScripts: [APIScriptUnit]
         let locationPath: [String]
+        let preResolvedOAuth2Token: String?
     }
 
     private struct LeanRequestOutcome: Sendable {
@@ -698,6 +699,41 @@ public enum APILoadTestEngine {
             }
         }
 
+        // Baseline variables copied into each VU for strict isolation
+        var baseColVars: [String: String] = [:]
+        for item in collection.variables where item.isEnabled {
+            let k = item.key.trimmingCharacters(in: .whitespaces)
+            guard !k.isEmpty else { continue }
+            baseColVars[k] = item.value
+        }
+        var baseEnvVars: [String: String] = [:]
+        if let environment {
+            for item in environment.variables where item.isEnabled {
+                let k = item.key.trimmingCharacters(in: .whitespaces)
+                guard !k.isEmpty else { continue }
+                baseEnvVars[k] = item.effectiveValue
+            }
+        }
+        let immutableColVars = baseColVars
+        let immutableEnvVars = baseEnvVars
+        let mergedBaseVars = immutableColVars.merging(immutableEnvVars) { _, envVal in envVal }
+
+        // Pre-resolve OAuth 2.0 tokens once per distinct configID before launching VUs
+        var resolvedOAuthTokens: [UUID: String] = [:]
+        for entry in rawEntries where entry.effectiveAuth.kind == .oauth2 {
+            let cid = entry.effectiveAuth.oauth2.configID
+            if resolvedOAuthTokens[cid] == nil {
+                let resolved = await APIOAuth2Manager.resolveValidToken(
+                    config: entry.effectiveAuth.oauth2,
+                    variables: mergedBaseVars,
+                    environmentID: environment?.id
+                )
+                if let tok = resolved.token, !tok.isEmpty {
+                    resolvedOAuthTokens[cid] = tok
+                }
+            }
+        }
+
         // Pre-compile headers, scripts & location paths once
         let preparedEntries: [PreparedLoadEntry] = rawEntries.map { entry in
             let inheritedHeaders = collection.inheritedEffectiveHeaders(forRequestID: entry.request.id)
@@ -725,27 +761,10 @@ public enum APILoadTestEngine {
                 mergedHeaderItems: mergedHeaders,
                 preScripts: pre,
                 postScripts: post,
-                locationPath: locPath
+                locationPath: locPath,
+                preResolvedOAuth2Token: entry.effectiveAuth.kind == .oauth2 ? resolvedOAuthTokens[entry.effectiveAuth.oauth2.configID] : nil
             )
         }
-
-        // Baseline variables copied into each VU for strict isolation
-        var baseColVars: [String: String] = [:]
-        for item in collection.variables where item.isEnabled {
-            let k = item.key.trimmingCharacters(in: .whitespaces)
-            guard !k.isEmpty else { continue }
-            baseColVars[k] = item.value
-        }
-        var baseEnvVars: [String: String] = [:]
-        if let environment {
-            for item in environment.variables where item.isEnabled {
-                let k = item.key.trimmingCharacters(in: .whitespaces)
-                guard !k.isEmpty else { continue }
-                baseEnvVars[k] = item.effectiveValue
-            }
-        }
-        let immutableColVars = baseColVars
-        let immutableEnvVars = baseEnvVars
 
         // Load optional CSV/JSON iterationData rows
         let resolvedDataRows: [[String: String]] = {
@@ -1375,6 +1394,10 @@ public enum APILoadTestEngine {
             if !k.isEmpty {
                 resolvedParams.append(APIKeyValueItem(key: k, value: v))
             }
+        } else if entry.effectiveAuth.kind == .oauth2 && entry.effectiveAuth.oauth2.addTokenTo == .query,
+                  let tok = entry.preResolvedOAuth2Token, !tok.isEmpty {
+            let paramName = APIVariableResolver.resolve(entry.effectiveAuth.oauth2.queryParamName, variables: activeVars).trimmingCharacters(in: .whitespaces)
+            resolvedParams.append(APIKeyValueItem(key: paramName.isEmpty ? "access_token" : paramName, value: tok))
         }
         let resolvedURLString = APIRequestRunner.buildFinalURLString(base: resolvedBase, queryParams: resolvedParams)
         guard let url = URL(string: resolvedURLString), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
@@ -1448,6 +1471,12 @@ public enum APILoadTestEngine {
             let val = APIVariableResolver.resolve(entry.effectiveAuth.apiKeyValue, variables: activeVars)
             if !name.isEmpty && !headers.keys.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
                 headers[name] = val
+            }
+        case .oauth2 where entry.effectiveAuth.oauth2.addTokenTo == .header:
+            if let tok = entry.preResolvedOAuth2Token, !tok.isEmpty,
+               !headers.keys.contains(where: { $0.lowercased() == "authorization" }) {
+                let prefix = APIVariableResolver.resolve(entry.effectiveAuth.oauth2.headerPrefix, variables: activeVars).trimmingCharacters(in: .whitespaces)
+                headers["Authorization"] = prefix.isEmpty ? tok : "\(prefix) \(tok)"
             }
         default:
             break
