@@ -151,6 +151,17 @@ struct APIStudioView: View {
             }
         }
         .background(CeptraTheme.canvasBG)
+        .apiStudioFileDropTarget(
+            title: "Drop Files or Folders to Import into API Studio",
+            multiItemTitleFormat: { "Drop \($0) Items to Import into API Studio" },
+            subtitle: "Auto-detects Postman, Insomnia, OpenAPI / Swagger, HAR, .http / .rest, .env, cURL, & Ceptra bundles.",
+            onDropURLs: { urls in
+                appState.importAPIFiles(urls: urls)
+            },
+            onDropUnreadable: {
+                appState.showBanner("Could not read dropped file(s).", isError: true)
+            }
+        )
     }
 
     private var studioWithLifecycle: some View {
@@ -342,6 +353,15 @@ struct APIStudioView: View {
                 }
             }
             .padding(.top, 4)
+
+            HStack(spacing: 5) {
+                Image(systemName: "tray.and.arrow.down")
+                    .font(.system(size: 10.5))
+                Text("Tip: Drag & drop files or folders anywhere to import collections & environments.")
+                    .font(.system(size: 11))
+            }
+            .foregroundStyle(CeptraTheme.textMuted)
+            .padding(.top, 6)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(CeptraTheme.canvasBG)
@@ -998,7 +1018,7 @@ struct APIStudioView: View {
                     Text("No Collections Yet")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(CeptraTheme.textSecondary)
-                    Text("Import Postman, Insomnia, OpenAPI, HAR, .http, or cURL — or load a live runnable example.")
+                    Text("Drop Postman, Insomnia, OpenAPI, HAR, .http, .env, or cURL files here — or import below.")
                         .font(.system(size: 11))
                         .foregroundStyle(CeptraTheme.textMuted)
                         .multilineTextAlignment(.center)
@@ -2865,6 +2885,32 @@ struct APIStudioView: View {
                     .buttonStyle(.bordered)
                 }
 
+                Button {
+                    appState.presentImportAPIFilePanel()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "tray.and.arrow.down")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(CeptraTheme.accent)
+                        Text("Drag & drop files or folders anywhere here to import (.json, .har, .http, .rest, .env, .curl)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(CeptraTheme.textSecondary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: 520)
+                    .background(CeptraTheme.panelBG.opacity(0.65), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(
+                                CeptraTheme.borderStrong.opacity(0.85),
+                                style: StrokeStyle(lineWidth: 1, dash: [5, 4])
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Click to browse files or drag & drop files/folders anywhere in API Studio")
+
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("TRY LIVE RUNNABLE EXAMPLES")
@@ -3038,6 +3084,17 @@ struct APIEnvironmentManagerSheet: View {
                         }
                     }
                     .listStyle(.sidebar)
+
+                    HStack(spacing: 5) {
+                        Image(systemName: "tray.and.arrow.down")
+                            .font(.system(size: 10))
+                        Text("Drop .env or Postman env JSON")
+                            .font(.system(size: 10.5))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(CeptraTheme.textMuted)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
                 }
                 .frame(width: 210)
                 .background(CeptraTheme.sidebarBG)
@@ -3322,6 +3379,30 @@ struct APIEnvironmentManagerSheet: View {
         }
         .frame(minWidth: 820, minHeight: 480)
         .background(CeptraTheme.canvasBG)
+        .apiStudioFileDropTarget(
+            title: "Drop Environment or Collection Files to Import",
+            multiItemTitleFormat: { "Drop \($0) Files to Import" },
+            subtitle: "Supports Postman Environments, .env files, Insomnia v4, and Ceptra bundles.",
+            formatBadges: [".env", "Postman Env", "Insomnia", "Ceptra Bundle"],
+            compact: true,
+            onDropURLs: { urls in
+                if isBulkMode && bulkIsDirty, let env = selectedEnv {
+                    commitBulkEdit(for: env)
+                }
+                let previousIDs = Set(appState.apiEnvironments.map(\.id))
+                appState.importAPIFiles(urls: urls)
+                if appState.pendingAPIImportPlan == nil {
+                    if let newlyAdded = appState.apiEnvironments.last(where: { !previousIDs.contains($0.id) }) {
+                        selectedEnvID = newlyAdded.id
+                    } else if let activeID = appState.apiActiveEnvironmentID {
+                        selectedEnvID = activeID
+                    }
+                }
+            },
+            onDropUnreadable: {
+                appState.showBanner("Could not read dropped file(s).", isError: true)
+            }
+        )
         .onAppear {
             selectedEnvID = appState.apiActiveEnvironmentID ?? appState.apiEnvironments.first?.id
         }
@@ -3479,6 +3560,13 @@ struct APIImportCurlSheet: View {
             }
 
             HStack {
+                HStack(spacing: 4) {
+                    Image(systemName: "tray.and.arrow.down")
+                        .font(.system(size: 10))
+                    Text("Tip: Drop a .curl, .sh, or .txt file here")
+                        .font(.system(size: 10.5))
+                }
+                .foregroundStyle(CeptraTheme.textMuted)
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -3495,8 +3583,60 @@ struct APIImportCurlSheet: View {
         .padding(18)
         .frame(width: 560, height: 320)
         .background(CeptraTheme.canvasBG)
+        .apiStudioFileDropTarget(
+            title: "Drop File to Load cURL Commands",
+            multiItemTitleFormat: { "Drop \($0) Files to Import" },
+            subtitle: "Loads .curl / .sh / .txt cURL commands into the editor, or imports other API formats directly.",
+            formatBadges: [".curl", ".sh", ".txt", "Postman", "OpenAPI", ".http"],
+            compact: true,
+            onDropURLs: { urls in
+                handleDroppedFiles(urls)
+            },
+            onDropUnreadable: {
+                appState.showBanner("Could not read dropped file(s).", isError: true)
+            }
+        )
         .onAppear {
             targetCollectionID = appState.selectedAPICollection?.id
+        }
+    }
+
+    private func handleDroppedFiles(_ urls: [URL]) {
+        let resolved = APIImportFileResolver.resolve(urls: urls)
+        guard !resolved.files.isEmpty else {
+            if !resolved.errors.isEmpty {
+                appState.showBanner(resolved.errors.joined(separator: " · "), isError: true)
+            }
+            return
+        }
+
+        var curlSegments: [String] = []
+        var allAreCurl = true
+        for fileURL in resolved.files {
+            let didAccess = fileURL.startAccessingSecurityScopedResource()
+            defer { if didAccess { fileURL.stopAccessingSecurityScopedResource() } }
+            guard let data = try? Data(contentsOf: fileURL),
+                  let text = String(data: data, encoding: .utf8),
+                  !APIFormatCodec.parseCurlCommands(text).isEmpty else {
+                allAreCurl = false
+                break
+            }
+            curlSegments.append(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
+        if allAreCurl && !curlSegments.isEmpty {
+            let combined = curlSegments.joined(separator: "\n\n")
+            if curlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                curlText = combined
+            } else {
+                curlText = curlText.trimmingCharacters(in: .whitespacesAndNewlines) + "\n\n" + combined
+            }
+            return
+        }
+
+        dismiss()
+        DispatchQueue.main.async {
+            appState.importAPIFiles(urls: urls)
         }
     }
 }

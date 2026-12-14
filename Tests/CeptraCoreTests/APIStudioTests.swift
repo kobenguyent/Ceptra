@@ -2762,4 +2762,122 @@ final class APIStudioTests: XCTestCase {
         let fileStore2 = FileBackedOAuth2TokenStore(fileURL: tmpTokensURL)
         XCTAssertEqual(fileStore2.token(forKey: "slot-1")?.accessToken, updatedCached.accessToken)
     }
+
+    func testDragAndDropFileResolverHandlesFilesFoldersSymlinksReferenceURLsAndCaps() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("ceptra-drop-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // 1. Create a realistic dropped folder with mixed API formats, nested folder, hidden .env, junk, & VCS dirs
+        let folder = root.appendingPathComponent("export-pack", isDirectory: true)
+        let nested = folder.appendingPathComponent("nested", isDirectory: true)
+        let gitDir = folder.appendingPathComponent(".git", isDirectory: true)
+        let nodeMods = folder.appendingPathComponent("node_modules", isDirectory: true)
+        let emptyDir = root.appendingPathComponent("empty-folder", isDirectory: true)
+        let fakePackage = root.appendingPathComponent("Demo.rtfd", isDirectory: true)
+        for dir in [folder, nested, gitDir, nodeMods, emptyDir, fakePackage] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        let sampleCol = APICollection(
+            name: "Dropped Orders API",
+            requests: [APIRequestItem(name: "List Orders", method: .get, url: "https://api.example.com/orders")]
+        )
+        let postmanData = try APIFormatCodec.exportPostmanCollectionV21(sampleCol)
+        let postmanFile = folder.appendingPathComponent("orders.postman_collection.json")
+        try postmanData.write(to: postmanFile)
+
+        let dotEnvFile = folder.appendingPathComponent(".env.staging")
+        try "BASE_URL=https://staging.example.com\nAPI_KEY=demo123\n".write(to: dotEnvFile, atomically: true, encoding: .utf8)
+
+        let httpFile = nested.appendingPathComponent("smoke.http")
+        try "GET https://api.example.com/health\n".write(to: httpFile, atomically: true, encoding: .utf8)
+
+        let curlScript = nested.appendingPathComponent("login.sh")
+        try "#!/usr/bin/env bash\ncurl -X POST https://api.example.com/login -d '{}'\n".write(to: curlScript, atomically: true, encoding: .utf8)
+
+        // Files that MUST be silently skipped during folder expansion
+        try "Just a readme file".write(to: folder.appendingPathComponent("README.txt"), atomically: true, encoding: .utf8)
+        try "#!/bin/sh\necho hello\n".write(to: folder.appendingPathComponent("build.sh"), atomically: true, encoding: .utf8)
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: folder.appendingPathComponent("logo.png"))
+        try Data([0x00, 0x01]).write(to: folder.appendingPathComponent(".DS_Store"))
+        try postmanData.write(to: gitDir.appendingPathComponent("ignored.json"))
+        try postmanData.write(to: nodeMods.appendingPathComponent("ignored.json"))
+        try postmanData.write(to: fakePackage.appendingPathComponent("inside-pkg.json"))
+
+        // Symlink loop inside folder must NOT cause infinite recursion
+        let loopLink = nested.appendingPathComponent("loop-parent")
+        try fm.createSymbolicLink(at: loopLink, withDestinationURL: folder)
+
+        // Extensionless file dropped directly MUST still be accepted
+        let extensionlessCurl = root.appendingPathComponent("quick-curl")
+        try "curl https://api.example.com/ping".write(to: extensionlessCurl, atomically: true, encoding: .utf8)
+
+        // Oversized file guard
+        let bigFile = root.appendingPathComponent("huge.json")
+        try Data(repeating: 0x20, count: 2048).write(to: bigFile)
+
+        // 2. Finder file-reference URL (`file:///.file/id=...`) normalizes back to real path & filename
+        let fileRefURL = try XCTUnwrap((postmanFile as NSURL).fileReferenceURL())
+        let normalizedRef = try XCTUnwrap(APIImportFileResolver.normalizeFileURL(fileRefURL))
+        XCTAssertEqual(normalizedRef.lastPathComponent, "orders.postman_collection.json")
+        XCTAssertFalse(normalizedRef.absoluteString.contains("/.file/id="))
+
+        // 3. Resolve folder + duplicate file-ref URL + extensionless direct file in one batch
+        let resolved = APIImportFileResolver.resolve(urls: [folder, fileRefURL, extensionlessCurl])
+        XCTAssertTrue(resolved.errors.isEmpty, "Unexpected errors: \(resolved.errors)")
+        let resolvedNames = resolved.files.map(\.lastPathComponent)
+        XCTAssertEqual(resolvedNames.count, 5, "Expected deduplicated 4 folder files + 1 direct extensionless file, got \(resolvedNames)")
+        XCTAssertTrue(resolvedNames.contains("orders.postman_collection.json"))
+        XCTAssertTrue(resolvedNames.contains(".env.staging"))
+        XCTAssertTrue(resolvedNames.contains("smoke.http"))
+        XCTAssertTrue(resolvedNames.contains("login.sh"))
+        XCTAssertTrue(resolvedNames.contains("quick-curl"))
+        XCTAssertFalse(resolvedNames.contains("README.txt"))
+        XCTAssertFalse(resolvedNames.contains("build.sh"))
+        XCTAssertFalse(resolvedNames.contains("ignored.json"))
+        XCTAssertFalse(resolvedNames.contains(".DS_Store"))
+
+        // 4. Every resolved file parses cleanly via APIFormatCodec
+        var parsedCollections = 0
+        var parsedEnvs = 0
+        for fileURL in resolved.files {
+            let outcome = try APIFormatCodec.importData(Data(contentsOf: fileURL), fileName: fileURL.lastPathComponent)
+            parsedCollections += outcome.collections.count
+            parsedEnvs += outcome.environments.count
+        }
+        XCTAssertEqual(parsedCollections, 4) // postman + http + curl script + extensionless curl
+        XCTAssertEqual(parsedEnvs, 1) // .env.staging
+
+        // 5. Error paths: empty folder, package bundle, missing file, non-file URL, size cap, & file count cap
+        let missingFile = root.appendingPathComponent("does-not-exist.json")
+        let remoteURL = try XCTUnwrap(URL(string: "https://example.com/collection.json"))
+        let errRes = APIImportFileResolver.resolve(
+            urls: [emptyDir, fakePackage, missingFile, remoteURL, bigFile],
+            maxFileBytes: 1024
+        )
+        XCTAssertTrue(errRes.files.isEmpty)
+        XCTAssertEqual(errRes.errors.count, 5)
+        XCTAssertTrue(errRes.errors.contains(where: { $0.contains("No supported API files found") }))
+        XCTAssertTrue(errRes.errors.contains(where: { $0.contains("Package bundles cannot be imported") }))
+        XCTAssertTrue(errRes.errors.contains(where: { $0.contains("File not found") }))
+        XCTAssertTrue(errRes.errors.contains(where: { $0.contains("Only local files") }))
+        XCTAssertTrue(errRes.errors.contains(where: { $0.contains("exceeds") }))
+
+        let cappedRes = APIImportFileResolver.resolve(urls: [folder], maxFiles: 2)
+        XCTAssertEqual(cappedRes.files.count, 2)
+        XCTAssertTrue(cappedRes.errors.contains(where: { $0.contains("only the first 2 files") }))
+
+        // 6. Known extension classifier check
+        XCTAssertTrue(APIImportFileResolver.hasKnownAPIImportExtension(URL(fileURLWithPath: "/tmp/col.json")))
+        XCTAssertTrue(APIImportFileResolver.hasKnownAPIImportExtension(URL(fileURLWithPath: "/tmp/trace.har")))
+        XCTAssertTrue(APIImportFileResolver.hasKnownAPIImportExtension(URL(fileURLWithPath: "/tmp/api.http")))
+        XCTAssertTrue(APIImportFileResolver.hasKnownAPIImportExtension(URL(fileURLWithPath: "/tmp/api.rest")))
+        XCTAssertTrue(APIImportFileResolver.hasKnownAPIImportExtension(URL(fileURLWithPath: "/tmp/req.curl")))
+        XCTAssertTrue(APIImportFileResolver.hasKnownAPIImportExtension(URL(fileURLWithPath: "/tmp/.env")))
+        XCTAssertTrue(APIImportFileResolver.hasKnownAPIImportExtension(URL(fileURLWithPath: "/tmp/.env.production")))
+        XCTAssertFalse(APIImportFileResolver.hasKnownAPIImportExtension(URL(fileURLWithPath: "/tmp/photo.png")))
+        XCTAssertFalse(APIImportFileResolver.hasKnownAPIImportExtension(URL(fileURLWithPath: "/tmp/.DS_Store")))
+    }
 }

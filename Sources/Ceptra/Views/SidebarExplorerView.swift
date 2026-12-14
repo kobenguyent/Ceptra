@@ -665,6 +665,9 @@ private struct ProjectTreeNodeView: View {
             .onHover { hovering in
                 isHovered = hovering
             }
+            .onDrag {
+                NSItemProvider(object: node.url as NSURL)
+            }
             .contextMenu {
                 Button("New File in \"\(node.name)\"…") {
                     appState.presentNewFileSheet(inDirectory: node.relativePath)
@@ -767,6 +770,9 @@ private struct ProjectTreeNodeView: View {
         .onHover { hovering in
             isHovered = hovering
         }
+        .onDrag {
+            NSItemProvider(object: file.url as NSURL)
+        }
         .help(file.relativePath)
         .contextMenu {
             let parentDir = parentRelativeDirectory(for: file.relativePath)
@@ -783,7 +789,7 @@ private struct ProjectTreeNodeView: View {
                 }
                 Divider()
             }
-            if ["json", "http", "rest", "env"].contains(file.fileExtension.lowercased()) || file.name.lowercased().hasPrefix(".env") {
+            if APIImportFileResolver.hasKnownAPIImportExtension(file.url) {
                 Button("Import into API Studio") {
                     appState.importAPIFiles(urls: [file.url])
                 }

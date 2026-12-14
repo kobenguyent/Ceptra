@@ -46,6 +46,63 @@ struct APISyntaxCodeEditor: View {
 private final class APISyntaxNSTextView: NSTextView {
     var tabWidth: Int = 2
 
+    private static let blockedFileDragTypes: Set<NSPasteboard.PasteboardType> = [
+        .fileURL,
+        .URL,
+        NSPasteboard.PasteboardType("NSFilenamesPboardType"),
+        NSPasteboard.PasteboardType("public.file-url"),
+        NSPasteboard.PasteboardType("public.url"),
+        NSPasteboard.PasteboardType("CorePasteboardFlavorType 0x6675726C")
+    ]
+
+    override var acceptableDragTypes: [NSPasteboard.PasteboardType] {
+        guard isEditable else { return [] }
+        return [.string]
+    }
+
+    override func registerForDraggedTypes(_ newTypes: [NSPasteboard.PasteboardType]) {
+        guard isEditable else {
+            super.unregisterDraggedTypes()
+            return
+        }
+        let filtered = newTypes.filter { !Self.blockedFileDragTypes.contains($0) }
+        super.registerForDraggedTypes(filtered)
+    }
+
+    func syncDraggedTypesForEditability() {
+        if isEditable {
+            super.registerForDraggedTypes([.string])
+        } else {
+            super.unregisterDraggedTypes()
+        }
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if Self.containsFileURL(in: sender.draggingPasteboard) {
+            return []
+        }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if Self.containsFileURL(in: sender.draggingPasteboard) {
+            return []
+        }
+        return super.draggingUpdated(sender)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        if Self.containsFileURL(in: sender.draggingPasteboard) {
+            return false
+        }
+        return super.performDragOperation(sender)
+    }
+
+    private static func containsFileURL(in pasteboard: NSPasteboard) -> Bool {
+        guard let types = pasteboard.types else { return false }
+        return types.contains(.fileURL) || types.contains(NSPasteboard.PasteboardType("NSFilenamesPboardType"))
+    }
+
     override func insertTab(_ sender: Any?) {
         insertText(String(repeating: " ", count: max(2, tabWidth)), replacementRange: selectedRange())
     }
@@ -125,6 +182,7 @@ private struct APISyntaxTextViewRepresentable: NSViewRepresentable {
         textView.autoresizingMask = [.width]
         textView.textContainerInset = NSSize(width: 8, height: 8)
         textView.tabWidth = (language == .python) ? 4 : 2
+        textView.syncDraggedTypesForEditability()
 
         scrollView.documentView = textView
         context.coordinator.scrollView = scrollView
@@ -149,7 +207,10 @@ private struct APISyntaxTextViewRepresentable: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let textView = context.coordinator.textView else { return }
-        textView.isEditable = isEditable
+        if textView.isEditable != isEditable {
+            textView.isEditable = isEditable
+            textView.syncDraggedTypesForEditability()
+        }
         textView.tabWidth = (language == .python) ? 4 : 2
         textView.insertionPointColor = isDark
             ? NSColor(srgbRed: 0.36, green: 0.72, blue: 1.0, alpha: 1.0)

@@ -849,13 +849,23 @@ extension AppState {
     }
 
     func importAPIFiles(urls: [URL]) {
+        guard !urls.isEmpty else { return }
         ensureAPIStudioLoaded()
+
+        let resolved = APIImportFileResolver.resolve(urls: urls)
         var incomingCollections: [APIImportDuplicateDetector.IncomingItem<APICollection>] = []
         var incomingEnvironments: [APIImportDuplicateDetector.IncomingItem<APIEnvironment>] = []
         var detectedFormats: [APISourceFormat] = []
-        var errors: [String] = []
+        var errors: [String] = resolved.errors
 
-        for url in urls {
+        for url in resolved.files {
+            let didAccess = url.startAccessingSecurityScopedResource()
+            defer {
+                if didAccess {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+
             do {
                 let data = try Data(contentsOf: url)
                 let outcome = try APIFormatCodec.importData(data, fileName: url.lastPathComponent)
@@ -930,11 +940,20 @@ extension AppState {
             isAPIStudioVisible = true
         }
 
-        let fmtLabel = plan.detectedFormats.last.map { " (\($0.displayName))" } ?? ""
-        if outcome.summary.totalMutatedCount > 0 || outcome.summary.totalSkippedCount > 0 {
-            showBanner(outcome.summary.bannerMessage(formatLabel: fmtLabel))
+        let fmtLabel: String
+        if plan.detectedFormats.isEmpty {
+            fmtLabel = ""
+        } else {
+            fmtLabel = " (\(plan.detectedFormats.map(\.displayName).joined(separator: ", ")))"
         }
-        if !plan.errors.isEmpty {
+
+        let hasSummary = outcome.summary.totalMutatedCount > 0 || outcome.summary.totalSkippedCount > 0
+        if hasSummary && !plan.errors.isEmpty {
+            let summaryText = outcome.summary.bannerMessage(formatLabel: fmtLabel)
+            showBanner("\(summaryText) · \(plan.errors.joined(separator: " · "))", isError: true)
+        } else if hasSummary {
+            showBanner(outcome.summary.bannerMessage(formatLabel: fmtLabel))
+        } else if !plan.errors.isEmpty {
             showBanner(plan.errors.joined(separator: " · "), isError: true)
         }
     }
